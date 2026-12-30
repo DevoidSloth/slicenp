@@ -369,8 +369,8 @@ const NATIVE_PROCESSES: [(&str, f64, &str); 6] = [
     ("Fine", 0.3, "Best surfaces, slowest."),
     ("Balanced", 0.5, "Good default."),
     ("Draft", 0.7, "Fast, visible layers."),
-    ("Strong", 0.5, "More walls, brick layers and gyroid infill."),
-    ("Strong non-planar", 0.5, "Strong, plus interlocking wave layers."),
+    ("Strong", 0.5, "Wide lines, more walls and thicker skins."),
+    ("Strong non-planar", 0.5, "Experimental: Strong, plus wave layers. Check it against Strong with your loads first."),
     ("Smooth tops", 0.4, "Curved shells on gently sloped top surfaces."),
 ];
 
@@ -412,7 +412,10 @@ fn native_process(name: &str, pr: &Printer) -> Option<Preset<Process>> {
             p.sparse_infill_density = 25.0;
             p.top_shell_layers = 6;
             p.bottom_shell_layers = 5;
-            p.brick_layers = name == "Strong";
+            // Wide beads bond better; waves are only known to help when the bead is
+            // well over nozzle width (Allum 2021).
+            p.line_width = d * 1.5;
+            p.top_surface_line_width = d * 1.05;
             if name == "Strong non-planar" {
                 p.np_mode = "wave".into();
             }

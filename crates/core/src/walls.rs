@@ -116,20 +116,29 @@ pub fn centerlines(region: &[Path], min_w: f64, max_w: f64) -> Vec<VarLine> {
 
 fn medial(region: &[Path], min_w: f64, max_w: f64) -> Option<Vec<VarLine>> {
     const K: f64 = 1000.0;
-    let mut segs: Vec<[i32; 4]> = vec![];
-    for p in region {
-        let q: Vec<[i32; 2]> = simplify(p, 0.01, true).iter().map(|v| [(v.x * K).round() as i32, (v.y * K).round() as i32]).collect();
-        for i in 0..q.len() {
-            let (a, b) = (q[i], q[(i + 1) % q.len()]);
-            if a != b {
-                segs.push([a[0], a[1], b[0], b[1]]);
+    let segments = |tol: f64| {
+        let mut segs: Vec<[i32; 4]> = vec![];
+        for p in region {
+            let q: Vec<[i32; 2]> = simplify(p, tol, true).iter().map(|v| [(v.x * K).round() as i32, (v.y * K).round() as i32]).collect();
+            for i in 0..q.len() {
+                let (a, b) = (q[i], q[(i + 1) % q.len()]);
+                if a != b {
+                    segs.push([a[0], a[1], b[0], b[1]]);
+                }
             }
         }
-    }
-    if segs.len() < 3 {
-        return None;
-    }
-    let d = Builder::<i32>::default().with_segments(segs.iter()).ok()?.build().ok()?;
+        segs
+    };
+    // Rounding can make neighbouring edges cross, which the diagram builder answers with a
+    // panic or an error. Coarser outlines resolve that; without a diagram the gap stays unfilled.
+    let (segs, d) = [0.01, 0.025, 0.05].into_iter().find_map(|tol| {
+        let segs = segments(tol);
+        if segs.len() < 3 {
+            return None;
+        }
+        let d = std::panic::catch_unwind(|| Builder::<i32>::default().with_segments(segs.iter()).ok()?.build().ok()).ok()??;
+        Some((segs, d))
+    })?;
     let idx = EdgeIndex::new(region);
     let seg = |i: usize| {
         let s = segs[i];
