@@ -661,7 +661,7 @@ impl Session {
                 self.edit(|st| {
                     let i = find(st, k)?.clone();
                     if !i.mods.is_empty() {
-                        return Err(bad("Remove the modifiers and painted areas of this object before cutting it."));
+                        return Err(bad("Remove the modifiers and the painted supports or seams of this object before cutting it. Painted colors can stay."));
                     }
                     let (a, b) = crate::cut::cut(&i.world(), point, normal.unwrap_or([0.0, 0.0, 1.0]))?;
                     st.items.retain(|x| x.id != k);

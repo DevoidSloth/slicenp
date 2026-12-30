@@ -14,7 +14,7 @@ pub fn cut(m: &Mesh, point: V3, normal: V3) -> Result<(Mesh, Mesh)> {
         return Ok(c);
     }
     if !m.info().watertight {
-        return Err(Error::Mesh("The model has holes or overlapping faces. Repair it before cutting.".into()));
+        return Err(Error::Mesh("The model has holes or overlapping faces. Repair it in a mesh editor, then load it again.".into()));
     }
     for o in [0.013, -0.013, 0.027, -0.027, 0.045, -0.045, 0.07, -0.07, 0.1, -0.1] {
         if let Some(c) = once(m, point, normal, o).ok().flatten().filter(|c| good(c)) {

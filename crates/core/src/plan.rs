@@ -358,7 +358,7 @@ pub fn plan(job: &Job, pr: &Progress) -> Result<Plan> {
         }
     }
     if broken > 0 {
-        warnings.push(format!("The mesh has holes: {broken} contours could not be closed. Repair the model if the preview looks wrong."));
+        warnings.push(format!("The mesh has holes: {broken} contours could not be closed. If the preview looks wrong, repair the model in a mesh editor and load it again."));
     }
     pr.check()?;
 
