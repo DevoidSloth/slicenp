@@ -29,3 +29,34 @@ jobs:
             target/release/slicenp
             target/release/slicenp.exe
           if-no-files-found: error
+  app:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+      - run: npm ci
+      - run: npx tauri build
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: slicenp-app-${{ runner.os }}
+          path: |
+            app/src-tauri/target/release/bundle/nsis/*.exe
+            app/src-tauri/target/release/bundle/msi/*.msi
+            app/src-tauri/target/release/bundle/dmg/*.dmg
+          if-no-files-found: error

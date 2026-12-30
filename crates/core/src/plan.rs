@@ -434,6 +434,11 @@ pub fn by_object(job: &Job) -> bool {
 }
 
 fn validate(job: &Job, w: &mut Vec<String>) -> Result<()> {
+    let (pp, mc) = (&job.process.settings, &job.printer.settings);
+    let set = p2(pp.manual_park_x, pp.manual_park_y);
+    if set.x >= 0.0 && set.y >= 0.0 && contains(&exclude_region(mc), set) {
+        return Err(Error::Slice(format!("The park position {:.0}, {:.0} lies in an area this printer reserves. Choose another, or set it to -1 for automatic.", set.x, set.y)));
+    }
     if by_object(job) {
         if job.process.settings.raft_layers > 0 {
             return Err(Error::Slice("Printing by object does not work with a raft. Turn off the raft or print by layer.".into()));

@@ -95,6 +95,12 @@ they are kept as a separate file that the app loads if it is there. Everything w
 node scripts/fetch-orca-profiles.mjs     # downloads the profiles and writes packs/orca.npack
 ```
 
+To use it, copy `orca.npack` into the `packs` folder of the app's settings folder:
+
+- Windows: `%APPDATA%\com.slicenp.app\packs`
+- macOS: `~/Library/Application Support/com.slicenp.app/packs`
+
+Installers never contain the pack unless you ask for it with `npx tauri build --config src-tauri/tauri.packs.conf.json`.
 If you distribute the pack, the AGPL applies to it. Delete the file to remove it.
 
 ## Documentation
