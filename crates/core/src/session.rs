@@ -640,6 +640,40 @@ impl Session {
                     Ok(json!(objects(st)))
                 })
             }
+            "model.cut" => {
+                let k = id(&p)?;
+                let bed = self.resolve(&lock(&self.state))?.0.settings;
+                let (z, normal): (Option<f64>, Option<V3>) = (opt(&p, "z")?, opt(&p, "normal")?);
+                let point: Option<V3> = opt(&p, "point")?;
+                let keep = opt::<String>(&p, "keep")?.unwrap_or_else(|| "both".into());
+                if !["both", "lower", "upper"].contains(&keep.as_str()) {
+                    return Err(bad("'keep' is both, lower or upper."));
+                }
+                let point = point.or(z.map(|z| [0.0, 0.0, z])).ok_or_else(|| bad("Give a height 'z', or a 'point' and a 'normal'."))?;
+                self.edit(|st| {
+                    let i = find(st, k)?.clone();
+                    if !i.mods.is_empty() {
+                        return Err(bad("Remove the modifiers and painted areas of this object before cutting it."));
+                    }
+                    let (a, b) = crate::cut::cut(&i.world(), point, normal.unwrap_or([0.0, 0.0, 1.0]))?;
+                    st.items.retain(|x| x.id != k);
+                    for (part, label) in [(a, "lower"), (b, "upper")] {
+                        if keep != "both" && keep != label {
+                            continue;
+                        }
+                        let (lo, hi) = part.bounds();
+                        let o: V3 = std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0);
+                        let mut m = part;
+                        m.map(|v| sub(v, o));
+                        st.items.push(Item { id: st.next, name: format!("{} {label}", i.name), mesh: Arc::new(m), t: Transform { translate: [o[0], o[1]], ..Default::default() }, ..i.clone() });
+                        st.next += 1;
+                    }
+                    if keep == "both" {
+                        arrange(st, &bed);
+                    }
+                    Ok(json!(objects(st)))
+                })
+            }
             "model.remove" => self.edit(|st| {
                 let k = id(&p)?;
                 find(st, k)?;
@@ -1222,6 +1256,11 @@ mod tests {
         for _ in 0..5 {
             s.call("model.duplicate", json!({"id": 1})).unwrap();
         }
+        let n = s.call("project.get", json!({})).unwrap()["objects"].as_array().unwrap().len();
+        let c = s.call("model.cut", json!({"id": 1, "z": 1.0})).unwrap();
+        assert_eq!(c.as_array().unwrap().len(), n + 1);
+        assert!(c.as_array().unwrap().iter().all(|o| o["info"]["min"][2].as_f64().unwrap().abs() < 1e-6 && o["info"]["watertight"] == true));
+        assert!(s.call("model.cut", json!({"id": 2, "z": 1000.0})).is_err());
         let o = s.call("model.arrange", json!({})).unwrap();
         let b: Vec<(V3, V3)> = o.as_array().unwrap().iter().map(|o| (serde_json::from_value(o["info"]["min"].clone()).unwrap(), serde_json::from_value(o["info"]["max"].clone()).unwrap())).collect();
         for i in 0..b.len() {

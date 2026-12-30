@@ -59,6 +59,7 @@ Lengths mm, angles degrees, forces N, stresses MPa. Slots are 1-based. Binary ar
 | `model.mesh` | `{id}` | `{positions: base64 f32 xyz per triangle corner, in plate coordinates, paint: base64 u8 per triangle}` |
 | `model.update` | `{id, name?, slot?, transform?, settings?: {}, modifiers?: [Modifier]}` | `Object` |
 | `model.paint` | `{id, triangles: [int], slot}` (0 clears) | `Object` |
+| `model.cut` | `{id, z}` or `{id, point, normal}`, `keep?: both\|lower\|upper` | plate coordinates; `[Object]` with closed halves. Refused while the object has modifiers |
 | `model.duplicate` / `model.remove` | `{id}` | `[Object]` |
 | `model.arrange` | | `[Object]` |
 | `model.orient` | `{id, triangle?}` lay that face down, or automatic | `Object` |

@@ -2,6 +2,7 @@
 
 pub mod calibrate;
 pub mod collide;
+pub mod cut;
 pub mod estimate;
 pub mod field;
 pub mod gcode;
