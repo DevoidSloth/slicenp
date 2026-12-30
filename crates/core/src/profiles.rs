@@ -1,0 +1,590 @@
+//! Preset catalog: the built-in presets plus optional external packs.
+//!
+//! A pack is a gzipped JSON file produced from a slicer's profile folder with
+//! `slicenp packs build`. Packs live beside the app or in the user folder and
+//! are discovered at runtime. Nothing here depends on one being present, so a
+//! pack can be removed by deleting its file.
+
+use crate::settings::{Filament, Printer, Process, Setting};
+use crate::{materials, native, Error, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Write};
+use std::path::Path;
+
+pub type Raw = Map<String, Value>;
+type Section = HashMap<String, Raw>;
+
+#[derive(Serialize, Deserialize, Default)]
+pub struct Pack {
+    pub name: String,
+    pub source: String,
+    pub license: String,
+    pub vendors: BTreeMap<String, Vendor>,
+}
+#[derive(Serialize, Deserialize, Default)]
+pub struct Vendor {
+    pub machine: Section,
+    pub filament: Section,
+    pub process: Section,
+}
+
+const LIBRARY: &str = "OrcaFilamentLibrary";
+
+impl Pack {
+    /// Reads a slicer `profiles` directory. Returns the pack and skipped files.
+    pub fn from_dir(dir: &Path, name: &str, source: &str, license: &str) -> Result<(Pack, Vec<String>)> {
+        let mut pack = Pack { name: name.into(), source: source.into(), license: license.into(), ..Default::default() };
+        let mut skipped = vec![];
+        for v in std::fs::read_dir(dir)?.flatten().filter(|e| e.path().is_dir()) {
+            let vname = v.file_name().to_string_lossy().into_owned();
+            let mut vendor = Vendor::default();
+            let mut stack = vec![v.path()];
+            while let Some(d) = stack.pop() {
+                for e in std::fs::read_dir(&d)?.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                        continue;
+                    }
+                    if p.extension().is_none_or(|x| x != "json") {
+                        continue;
+                    }
+                    let s = String::from_utf8_lossy(&std::fs::read(&p)?).into_owned();
+                    let Ok(Value::Object(mut m)) = serde_json::from_str(s.trim_start_matches('\u{feff}')) else {
+                        skipped.push(p.display().to_string());
+                        continue;
+                    };
+                    let kind = m.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+                    let Some(n) = m.get("name").and_then(Value::as_str).map(String::from) else { continue };
+                    ["from", "setting_id", "filament_id", "description", "thumbnails", "name"].iter().for_each(|k| {
+                        m.remove(*k);
+                    });
+                    match kind.as_str() {
+                        "machine" => vendor.machine.insert(n, m),
+                        "filament" => vendor.filament.insert(n, m),
+                        "process" => vendor.process.insert(n, m),
+                        _ => None,
+                    };
+                }
+            }
+            if !(vendor.machine.is_empty() && vendor.filament.is_empty()) {
+                pack.vendors.insert(vname, vendor);
+            }
+        }
+        if pack.vendors.is_empty() {
+            return Err(Error::Config(format!("No slicer profiles found in {}", dir.display())));
+        }
+        Ok((pack, skipped))
+    }
+    pub fn save(&self, p: &Path) -> Result<()> {
+        let mut e = flate2::write::GzEncoder::new(std::fs::File::create(p)?, flate2::Compression::best());
+        e.write_all(&serde_json::to_vec(self)?)?;
+        e.finish()?;
+        Ok(())
+    }
+    pub fn load(p: &Path) -> Result<Pack> {
+        let mut s = vec![];
+        flate2::read::GzDecoder::new(std::fs::File::open(p)?).take(1 << 30).read_to_end(&mut s)?;
+        Ok(serde_json::from_slice(&s)?)
+    }
+}
+
+/// Follows `inherits` and `include` chains into one flat map.
+fn resolve(s: &Section, extra: Option<&Section>, name: &str) -> Option<Raw> {
+    let mut chain = vec![];
+    let mut cur = name.to_string();
+    let mut seen = HashSet::new();
+    while !cur.is_empty() && seen.insert(cur.clone()) {
+        let Some(m) = s.get(&cur).or_else(|| extra.and_then(|x| x.get(&cur))) else { break };
+        chain.push(m);
+        cur = m.get("inherits").and_then(Value::as_str).unwrap_or("").to_string();
+    }
+    if chain.is_empty() {
+        return None;
+    }
+    let mut out = Raw::new();
+    for m in chain.into_iter().rev() {
+        if let Some(Value::Array(inc)) = m.get("include") {
+            for i in inc.iter().filter_map(Value::as_str) {
+                if let Some(x) = s.get(i) {
+                    out.extend(x.clone());
+                }
+            }
+        }
+        out.extend(m.clone());
+    }
+    ["inherits", "include", "type"].iter().for_each(|k| {
+        out.remove(*k);
+    });
+    Some(out)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PrinterRef {
+    /// Stable id: `pack/vendor/preset name`.
+    pub id: String,
+    pub vendor: String,
+    pub model: String,
+    pub nozzle: f64,
+    pub name: String,
+    pub source: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PresetRef {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub source: String,
+    pub note: String,
+    pub default: bool,
+}
+
+/// A typed preset plus the original key/value map used by G-code templates.
+#[derive(Clone, Debug, Default)]
+pub struct Preset<T> {
+    pub settings: T,
+    pub raw: Raw,
+}
+
+#[derive(Default)]
+pub struct Catalog {
+    packs: Vec<(String, Pack)>,
+}
+
+fn s(m: &Raw, k: &str) -> String {
+    m.get(k).and_then(String::parse_opt).unwrap_or_default()
+}
+fn num(m: &Raw, k: &str) -> Option<f64> {
+    m.get(k).and_then(f64::parse)
+}
+fn list(m: &Raw, k: &str) -> Vec<String> {
+    match m.get(k) {
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(String::from).collect(),
+        Some(Value::String(x)) if !x.is_empty() => x.split(',').map(|y| y.trim().to_string()).collect(),
+        _ => vec![],
+    }
+}
+trait ParseOpt {
+    fn parse_opt(v: &Value) -> Option<String>;
+}
+impl ParseOpt for String {
+    fn parse_opt(v: &Value) -> Option<String> {
+        <String as Setting>::parse(v)
+    }
+}
+
+impl Catalog {
+    pub fn load(dirs: &[&Path]) -> (Catalog, Vec<String>) {
+        let mut c = Catalog::default();
+        let mut errors = vec![];
+        for d in dirs {
+            let Ok(rd) = std::fs::read_dir(d) else { continue };
+            for p in rd.flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with(".npack")) {
+                let id = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                if c.packs.iter().any(|x| x.0 == id) {
+                    continue;
+                }
+                match Pack::load(&p) {
+                    Ok(k) => c.packs.push((id, k)),
+                    Err(e) => errors.push(format!("{}: {e}", p.display())),
+                }
+            }
+        }
+        (c, errors)
+    }
+    pub fn packs(&self) -> Vec<Value> {
+        self.packs.iter().map(|(id, p)| json!({"id": id, "name": p.name, "source": p.source, "license": p.license, "vendors": p.vendors.len()})).collect()
+    }
+    fn vendor(&self, id: &str) -> Option<(&Pack, &Vendor, String)> {
+        let mut it = id.splitn(3, '/');
+        let (p, v, n) = (it.next()?, it.next()?, it.next()?);
+        let pack = &self.packs.iter().find(|x| x.0 == p)?.1;
+        Some((pack, pack.vendors.get(v)?, n.to_string()))
+    }
+
+    pub fn printers(&self) -> Vec<PrinterRef> {
+        let mut out: Vec<PrinterRef> = native::list()
+            .flat_map(|(v, m)| {
+                native::NOZZLES.map(|n| PrinterRef {
+                    id: format!("native/{v}/{m} {n}"),
+                    vendor: v.into(),
+                    model: m.into(),
+                    nozzle: n,
+                    name: format!("{v} {m} {n} nozzle"),
+                    source: "Built-in".into(),
+                })
+            })
+            .collect();
+        for (pid, p) in &self.packs {
+            for (vn, v) in &p.vendors {
+                for (n, m) in &v.machine {
+                    if s(m, "instantiation") != "true" {
+                        continue;
+                    }
+                    let Some(r) = resolve(&v.machine, None, n) else { continue };
+                    let vendor = if vn == "BBL" { "Bambu Lab" } else { vn };
+                    let model = s(&r, "printer_model");
+                    out.push(PrinterRef {
+                        id: format!("{pid}/{vn}/{n}"),
+                        vendor: vendor.into(),
+                        model: model.strip_prefix(vendor).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).unwrap_or(model),
+                        nozzle: num(&r, "nozzle_diameter").unwrap_or(0.4),
+                        name: n.clone(),
+                        source: p.name.clone(),
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| (&a.vendor, &a.model).cmp(&(&b.vendor, &b.model)).then(a.nozzle.total_cmp(&b.nozzle)).then(a.id.cmp(&b.id)));
+        out
+    }
+
+    pub fn printer(&self, id: &str) -> Result<Preset<Printer>> {
+        let missing = || Error::Config(format!("Printer preset '{id}' was not found. Its profile pack may have been removed."));
+        if let Some(r) = id.strip_prefix("native/") {
+            let (v, rest) = r.split_once('/').ok_or_else(missing)?;
+            let (m, n) = rest.rsplit_once(' ').ok_or_else(missing)?;
+            let p = native::printer(v, m, n.parse().map_err(|_| missing())?).ok_or_else(missing)?;
+            return Ok(Preset { raw: p.to_map(), settings: p });
+        }
+        let (_, v, n) = self.vendor(id).ok_or_else(missing)?;
+        let raw = resolve(&v.machine, None, &n).ok_or_else(missing)?;
+        Ok(Preset { settings: import_printer(&raw), raw })
+    }
+
+    fn compatible(m: &Raw, printer: &str) -> bool {
+        let l = list(m, "compatible_printers");
+        l.is_empty() || l.iter().any(|x| x == printer)
+    }
+
+    pub fn filaments(&self, printer: &str) -> Vec<PresetRef> {
+        let mut out = vec![];
+        if let Some((p, v, n)) = self.vendor(printer) {
+            let pid = printer.split('/').next().unwrap_or("");
+            let vn = printer.split('/').nth(1).unwrap_or("");
+            let defaults = resolve(&v.machine, None, &n).map(|m| list(&m, "default_filament_profile")).unwrap_or_default();
+            let lib = p.vendors.get(LIBRARY).map(|l| &l.filament);
+            for (vname, sec, own) in [(vn, Some(&v.filament), true), (LIBRARY, lib, false)] {
+                for (f, m) in sec.into_iter().flatten() {
+                    if s(m, "instantiation") != "true" {
+                        continue;
+                    }
+                    let Some(r) = resolve(sec.unwrap(), lib, f) else { continue };
+                    // Vendor presets must name their printers; library ones fit all.
+                    if own && list(&r, "compatible_printers").is_empty() || !Self::compatible(&r, &n) {
+                        continue;
+                    }
+                    out.push(PresetRef {
+                        id: format!("{pid}/{vname}/{f}"),
+                        name: f.split(" @").next().unwrap_or(f).to_string(),
+                        kind: s(&r, "filament_type"),
+                        source: p.name.clone(),
+                        note: String::new(),
+                        default: defaults.contains(f),
+                    });
+                }
+            }
+            // A vendor preset overrides the library entry of the same name.
+            out.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.contains(LIBRARY).cmp(&b.id.contains(LIBRARY))));
+            out.dedup_by(|a, b| a.name == b.name);
+        }
+        out.extend(materials::MATERIALS.iter().map(|m| PresetRef {
+            id: format!("native/filament/{}", m.name),
+            name: m.name.into(),
+            kind: m.kind.into(),
+            source: "Built-in".into(),
+            note: m.note.into(),
+            default: m.name == "PLA" && printer.starts_with("native/"),
+        }));
+        out
+    }
+
+    pub fn filament(&self, id: &str, bed_type: &str) -> Result<Preset<Filament>> {
+        let missing = || Error::Config(format!("Filament preset '{id}' was not found. Its profile pack may have been removed."));
+        if let Some(n) = id.strip_prefix("native/filament/") {
+            let f = materials::MATERIALS.iter().find(|m| m.name == n).ok_or_else(missing)?.filament();
+            return Ok(Preset { raw: f.to_map(), settings: f });
+        }
+        let (p, v, n) = self.vendor(id).ok_or_else(missing)?;
+        let raw = resolve(&v.filament, p.vendors.get(LIBRARY).map(|l| &l.filament), &n).ok_or_else(missing)?;
+        Ok(Preset { settings: import_filament(&raw, bed_type), raw })
+    }
+
+    pub fn processes(&self, printer: &str) -> Vec<PresetRef> {
+        let mut out = vec![];
+        let nozzle = self.printer(printer).map_or(0.4, |p| p.settings.nozzle_diameter);
+        if let Some((p, v, n)) = self.vendor(printer) {
+            let base = printer.rsplit_once(&format!("/{n}")).map_or("", |x| x.0);
+            let def = resolve(&v.machine, None, &n).map(|m| s(&m, "default_print_profile")).unwrap_or_default();
+            for (f, m) in &v.process {
+                if s(m, "instantiation") != "true" {
+                    continue;
+                }
+                let Some(r) = resolve(&v.process, None, f) else { continue };
+                if !Self::compatible(&r, &n) {
+                    continue;
+                }
+                out.push(PresetRef {
+                    id: format!("{base}/{f}"),
+                    name: f.split(" @").next().unwrap_or(f).to_string(),
+                    kind: s(&r, "layer_height"),
+                    source: p.name.clone(),
+                    note: String::new(),
+                    default: *f == def,
+                });
+            }
+            out.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.name.cmp(&b.name)));
+        }
+        let none = !out.iter().any(|x| x.default);
+        for (q, k, note) in NATIVE_PROCESSES {
+            out.push(PresetRef {
+                id: format!("native/process/{q}"),
+                name: format!("{q} {:.2} mm", nozzle * k),
+                kind: format!("{:.3}", nozzle * k),
+                source: "Built-in".into(),
+                note: note.to_string(),
+                default: none && q == "Balanced",
+            });
+        }
+        out
+    }
+
+    pub fn process(&self, id: &str, printer: &Printer) -> Result<Preset<Process>> {
+        let missing = || Error::Config(format!("Process preset '{id}' was not found. Its profile pack may have been removed."));
+        let mut p = if let Some(n) = id.strip_prefix("native/process/") {
+            native_process(n, printer).ok_or_else(missing)?
+        } else {
+            let (_, v, n) = self.vendor(id).ok_or_else(missing)?;
+            let raw = resolve(&v.process, None, &n).ok_or_else(missing)?;
+            Preset { settings: import_process(&raw, printer), raw }
+        };
+        p.settings.travel_speed = p.settings.travel_speed.min(printer.machine_max_speed_x);
+        Ok(p)
+    }
+}
+
+const NATIVE_PROCESSES: [(&str, f64, &str); 6] = [
+    ("Fine", 0.3, "Best surfaces, slowest."),
+    ("Balanced", 0.5, "Good default."),
+    ("Draft", 0.7, "Fast, visible layers."),
+    ("Strong", 0.5, "More walls, brick layers and gyroid infill."),
+    ("Strong non-planar", 0.5, "Strong, plus interlocking wave layers."),
+    ("Smooth tops", 0.4, "Curved shells on gently sloped top surfaces."),
+];
+
+fn native_process(name: &str, pr: &Printer) -> Option<Preset<Process>> {
+    let k = NATIVE_PROCESSES.iter().find(|x| x.0 == name)?.1;
+    let d = pr.nozzle_diameter;
+    let v = pr.machine_max_speed_x;
+    let a = pr.machine_max_acceleration_x;
+    // Speeds follow the machine: old bed slingers stay slow, CoreXY runs fast.
+    let sp = |f: f64, cap: f64| (v * f).min(cap).round();
+    let mut p = Process {
+        layer_height: d * k,
+        initial_layer_print_height: (d * 0.5).min(pr.max_layer_height),
+        support_top_z_distance: (d * k).min(0.2),
+        support_bottom_z_distance: (d * k).min(0.2),
+        outer_wall_speed: sp(0.4, 200.0),
+        inner_wall_speed: sp(0.55, 300.0),
+        sparse_infill_speed: sp(0.55, 270.0),
+        internal_solid_infill_speed: sp(0.5, 250.0),
+        top_surface_speed: sp(0.35, 200.0),
+        gap_infill_speed: sp(0.4, 200.0),
+        support_speed: sp(0.4, 150.0),
+        travel_speed: v.min(500.0),
+        initial_layer_speed: sp(0.2, 50.0),
+        initial_layer_infill_speed: sp(0.3, 80.0),
+        default_acceleration: (a * 0.5).round(),
+        inner_wall_acceleration: (a * 0.4).round(),
+        outer_wall_acceleration: (a * 0.25).round(),
+        top_surface_acceleration: (a * 0.15).round(),
+        travel_acceleration: (a * 0.5).round(),
+        sparse_infill_acceleration: (a * 0.5).round(),
+        ..Process::default()
+    };
+    match name {
+        "Fine" => p.top_shell_layers = 7,
+        "Draft" => p.top_shell_layers = 4,
+        "Strong" | "Strong non-planar" => {
+            p.wall_loops = 5;
+            p.sparse_infill_density = 25.0;
+            p.top_shell_layers = 6;
+            p.bottom_shell_layers = 5;
+            p.brick_layers = name == "Strong";
+            if name == "Strong non-planar" {
+                p.np_mode = "wave".into();
+            }
+        }
+        "Smooth tops" => p.np_mode = "top_surface".into(),
+        _ => {}
+    }
+    Some(Preset { raw: p.to_map(), settings: p })
+}
+
+fn import_printer(r: &Raw) -> Printer {
+    let mut p = Printer::default();
+    p.apply(r);
+    let pts: Vec<(f64, f64)> = list(r, "printable_area")
+        .iter()
+        .filter_map(|x| x.split_once('x').and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?))))
+        .collect();
+    if pts.len() > 2 {
+        let f = |g: fn(f64, f64) -> f64, i: f64, k: fn(&(f64, f64)) -> f64| pts.iter().map(k).fold(i, g);
+        let (x0, x1) = (f(f64::min, f64::MAX, |p| p.0), f(f64::max, f64::MIN, |p| p.0));
+        let (y0, y1) = (f(f64::min, f64::MAX, |p| p.1), f(f64::max, f64::MIN, |p| p.1));
+        (p.bed_x, p.bed_y, p.bed_origin_x, p.bed_origin_y) = (x1 - x0, y1 - y0, x0, y0);
+        p.bed_round = pts.len() > 8;
+    }
+    p.bed_exclude_area = list(r, "bed_exclude_area").join(",");
+    let model = s(r, "printer_model");
+    let bambu = model.starts_with("Bambu Lab");
+    if bambu {
+        p.gcode_flavor = "bambu".into();
+        p.filament_slots = if model.contains("A1") { 4 } else { 16 };
+    } else if p.single_extruder_multi_material && !s(r, "change_filament_gcode").trim().is_empty() && s(r, "manual_filament_change") != "1" {
+        p.filament_slots = 4;
+    } else if let Some(Value::Array(n)) = r.get("nozzle_diameter") {
+        if !p.single_extruder_multi_material {
+            p.filament_slots = n.len().max(1) as i64;
+        }
+    }
+    if let Some(h) = num(r, "nozzle_height").filter(|h| *h > 0.0) {
+        p.np_nozzle_height = h;
+    }
+    if let Some(x) = num(r, "extruder_clearance_max_radius").or(num(r, "extruder_clearance_radius")).filter(|x| *x > 5.0) {
+        p.np_head_radius = x;
+    }
+    if let Some(x) = num(r, "extruder_clearance_height_to_rod").filter(|x| *x > 1.0) {
+        p.np_gantry_height = x.max(p.np_nozzle_height);
+    }
+    p.np_tip_radius = (p.nozzle_diameter * 1.25).max(0.4);
+    if p.max_layer_height < 0.051 {
+        p.max_layer_height = p.nozzle_diameter * 0.7;
+    }
+    if p.min_layer_height < 0.011 {
+        p.min_layer_height = p.nozzle_diameter * 0.2;
+    }
+    if p.machine_pause_gcode.trim().is_empty() {
+        p.machine_pause_gcode = match p.gcode_flavor.as_str() {
+            "bambu" => "M400 U1",
+            "klipper" => "PAUSE",
+            "reprapfirmware" => "M226",
+            _ => "M0",
+        }
+        .into();
+    }
+    p
+}
+
+fn import_filament(r: &Raw, bed_type: &str) -> Filament {
+    let mut f = materials::by_kind(&s(r, "filament_type")).filament();
+    f.apply(r);
+    let key = match bed_type {
+        "Cool Plate" => "cool_plate_temp",
+        "Engineering Plate" => "eng_plate_temp",
+        "High Temp Plate" => "hot_plate_temp",
+        "Supertack Plate" => "supertack_plate_temp",
+        _ => "textured_plate_temp",
+    };
+    for k in [key, "hot_plate_temp"] {
+        if let Some(t) = num(r, k).filter(|t| *t > 0.0) {
+            f.bed_temperature = t as i64;
+            f.bed_temperature_initial_layer = num(r, &format!("{k}_initial_layer")).unwrap_or(t) as i64;
+            break;
+        }
+    }
+    f.chamber_temperature = num(r, "chamber_temperature").or(num(r, "chamber_temperatures")).unwrap_or(0.0) as i64;
+    if s(r, "activate_chamber_temp_control") == "0" {
+        f.chamber_temperature = 0;
+    }
+    f
+}
+
+fn import_process(r: &Raw, pr: &Printer) -> Process {
+    let mut p = Process::default();
+    let mut m = r.clone();
+    // "105%" style values are relative to another quantity; resolve them first.
+    let abs = |k: &str| r.get(k).filter(|v| !String::parse_opt(v).unwrap_or_default().contains('%')).and_then(f64::parse);
+    for (k, v) in m.iter_mut() {
+        let Some(t) = String::parse_opt(v).filter(|t| t.trim().ends_with('%')) else { continue };
+        let Some(pc) = f64::parse(v) else { continue };
+        let base = if k.ends_with("line_width") {
+            pr.nozzle_diameter
+        } else if k == "seam_gap" {
+            *v = json!(pc);
+            continue;
+        } else if k == "seam_slope_min_length" || t.is_empty() {
+            continue;
+        } else if k.ends_with("_acceleration") {
+            abs("default_acceleration").unwrap_or(5000.0)
+        } else if k == "small_perimeter_speed" || k.starts_with("overhang_") {
+            abs("outer_wall_speed").unwrap_or(100.0)
+        } else if k == "initial_layer_print_height" || k.ends_with("_layer_height") {
+            abs("layer_height").unwrap_or(0.2)
+        } else if k.ends_with("_speed") {
+            abs("sparse_infill_speed").unwrap_or(200.0)
+        } else {
+            continue;
+        };
+        *v = json!(pc / 100.0 * base);
+    }
+    for (k, from, to) in [
+        ("sparse_infill_pattern", "zig-zag", "zigzag"),
+        ("sparse_infill_pattern", "monotonic", "rectilinear"),
+        ("sparse_infill_pattern", "2dhoneycomb", "honeycomb"),
+    ] {
+        if s(&m, k) == from {
+            m.insert(k.into(), json!(to));
+        }
+    }
+    let st = s(&m, "support_type");
+    if !st.is_empty() {
+        m.insert("support_type".into(), json!(if st.starts_with("tree") || st.contains("hybrid") { "tree(auto)" } else { "normal(auto)" }));
+    }
+    if s(&m, "brim_type").contains("outer") {
+        m.insert("brim_type".into(), json!("outer_only"));
+    }
+    p.apply(&m);
+    p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_catalog_is_complete_and_renders() {
+        let c = Catalog::default();
+        let ps = c.printers();
+        assert!(ps.len() > 250);
+        for r in &ps {
+            let p = c.printer(&r.id).unwrap();
+            assert!(c.processes(&r.id).iter().filter(|x| x.default).count() == 1);
+            let q = c.process("native/process/Balanced", &p.settings).unwrap().settings;
+            assert!(q.layer_height <= p.settings.max_layer_height, "{}", r.id);
+        }
+        for f in c.filaments("native/x/y") {
+            c.filament(&f.id, "").unwrap();
+        }
+    }
+    #[test]
+    fn pack_import_resolves_inheritance_and_percentages() {
+        let mk = |v: Value| v.as_object().unwrap().clone();
+        let mut ven = Vendor::default();
+        ven.machine.insert("base".into(), mk(json!({"printable_area":["0x0","300x0","300x280","0x280"],"nozzle_height":"5"})));
+        ven.machine.insert("M 0.4".into(), mk(json!({"inherits":"base","instantiation":"true","printer_model":"M","nozzle_diameter":["0.4"],"default_print_profile":"P"})));
+        ven.process.insert("P".into(), mk(json!({"instantiation":"true","line_width":"110%","outer_wall_speed":["200","1"],"small_perimeter_speed":"50%","sparse_infill_density":"15%"})));
+        ven.filament.insert("F @M".into(), mk(json!({"instantiation":"true","filament_type":["PETG"],"compatible_printers":["M 0.4"],"hot_plate_temp":["80"],"textured_plate_temp":["70"]})));
+        let c = Catalog { packs: vec![("t".into(), Pack { vendors: [("V".to_string(), ven)].into(), ..Default::default() })] };
+        let id = "t/V/M 0.4";
+        let p = c.printer(id).unwrap().settings;
+        assert_eq!((p.bed_x, p.bed_y, p.np_nozzle_height), (300.0, 280.0, 5.0));
+        let q = c.process("t/V/P", &p).unwrap().settings;
+        assert!((q.line_width - 0.44).abs() < 1e-9 && q.small_perimeter_speed == 100.0 && q.sparse_infill_density == 15.0);
+        assert_eq!(c.filament("t/V/F @M", "Textured PEI Plate").unwrap().settings.bed_temperature, 70);
+        assert_eq!(c.filament("t/V/F @M", "High Temp Plate").unwrap().settings.bed_temperature, 80);
+        assert!(c.filaments(id).iter().any(|f| f.name == "F"));
+        assert!(c.processes(id)[0].default);
+    }
+}
