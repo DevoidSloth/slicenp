@@ -94,6 +94,19 @@ impl ToolShape {
     }
 }
 
+/// Curved shells on top of a planar body.
+#[derive(Clone, Debug)]
+pub struct Shell {
+    pub region: Region,
+    pub count: usize,
+    pub dz: f64,
+    /// Height of the body's first layer; body layers end at `first + k * dz`.
+    pub first: f64,
+    /// Depth of the shell stack. Shrinks towards taller planar neighbours so that
+    /// the nozzle cone can reach the bottom of the pocket.
+    depth: Grid,
+}
+
 /// Regular grid of heights with bilinear lookup.
 #[derive(Clone, Debug)]
 pub struct Grid {
@@ -257,8 +270,7 @@ pub struct Field {
     center: P2,
     pub base: f64,
     pub cap: f64,
-    /// Conformal-shell footprint for `TopSurface`, with shell count and body layer height.
-    pub shell: Option<(Region, usize, f64)>,
+    pub shell: Option<Shell>,
     /// Fraction of the requested shape kept after clearance limiting (1 = unchanged).
     pub limited: f64,
     pub max_slope_deg: f64,
@@ -342,7 +354,7 @@ impl Field {
             }
             FieldMode::TopSurface => {
                 let g = Grid::top_of(mesh, bb.grown(2.0), cell, f64::NEG_INFINITY);
-                let region = shell_region(&g, slope, tool, base, dz * shells as f64);
+                let (region, depth) = shell_region(&g, slope, tool, base, dz * shells as f64, dz);
                 let mut g2 = g;
                 // Extend heights past the silhouette so edge lookups stay smooth.
                 for _ in 0..4 {
@@ -362,7 +374,7 @@ impl Field {
                 }
                 g2.h.iter_mut().filter(|h| **h == f64::NEG_INFINITY).for_each(|h| *h = 0.0);
                 f.cap = f64::INFINITY;
-                f.shell = Some((region, shells, dz));
+                f.shell = Some(Shell { region, count: shells, dz, first: dz, depth });
                 Shape::Grid(Box::new(g2))
             }
         };
@@ -410,7 +422,7 @@ impl Field {
         for i in 0..=n {
             for j in 0..=n {
                 let p = bb.min + p2(bb.size().x * i as f64 / n as f64, bb.size().y * j as f64 / n as f64);
-                if self.shell.as_ref().is_none_or(|s| contains(&s.0, p)) {
+                if self.shell.as_ref().is_none_or(|s| contains(&s.region, p)) {
                     m = m.max(self.grad(p).len());
                 }
             }
@@ -439,8 +451,8 @@ impl Field {
         if self.is_planar() || p[2] < self.base || p[2] > self.cap {
             return flat;
         }
-        if let Some((r, n, dz)) = &self.shell {
-            if p[2] < self.g(q) - *n as f64 * dz || !contains(r, q) {
+        if let Some(s) = &self.shell {
+            if p[2] < self.g(q) - s.depth.at(q) || !contains(&s.region, q) {
                 return flat;
             }
         }
@@ -471,7 +483,10 @@ impl Field {
     fn floor(&self, p: P2) -> f64 {
         match &self.shell {
             None => self.base,
-            Some((_, n, h)) => (((self.g(p) - *n as f64 * h) / h - 1e-6).ceil() * h).max(0.0),
+            Some(s) => {
+                let under = self.g(p) - s.depth.at(p);
+                (s.first + ((under - s.first) / s.dz - 1e-6).ceil() * s.dz).max(0.0)
+            }
         }
     }
     /// Nozzle height and deposited thickness of `l` at `p`; `th == 0` where the layer is absent.
@@ -504,14 +519,15 @@ impl Field {
         }
         let cell = (bb.size().x.max(bb.size().y) / 160.0).clamp(0.3, 1.5);
         let bb = bb.grown(1.0);
-        if let Some((r, n, h)) = &self.shell {
+        if let Some(s) = &self.shell {
+            let r = &s.region;
             if l.curved {
                 let mn = 0.3 * l.dz;
                 let lv = level_region(bb, cell, |p| l.zeta + self.g(p) - self.floor(p) - mn);
                 return Some(intersect(r, &lv));
             }
             // Body: drop what the shells will cover.
-            let covered = level_region(bb, cell, |p| l.zeta - h * 0.999 - (self.g(p) - *n as f64 * h));
+            let covered = level_region(bb, cell, |p| l.zeta - s.dz * 0.999 - (self.g(p) - s.depth.at(p)));
             let hole = intersect(r, &covered);
             return if hole.is_empty() { None } else { Some(diff(&[bb.rect()], &hole)) };
         }
@@ -554,7 +570,7 @@ impl Field {
             planar(&mut out, 0.0, top, Some(first));
             return out;
         }
-        if let Some((_, n, dz)) = &self.shell {
+        if let Some(Shell { count: n, dz, .. }) = &self.shell {
             planar(&mut out, 0.0, top, Some(first));
             out.extend((1..=*n).map(|k| Layer { curved: true, zeta: -((*n - k) as f64) * dz, dz: *dz }));
             return out;
@@ -587,10 +603,16 @@ fn level_probe(bb: BBox2, cell: f64) -> Vec<P2> {
 }
 
 /// Top-surface areas that are sloped, shallow enough, and reachable by the tool.
-fn shell_region(g: &Grid, slope: f64, tool: &ToolShape, base: f64, depth: f64) -> Region {
+fn shell_region(g: &Grid, slope: f64, tool: &ToolShape, base: f64, depth: f64, dz: f64) -> (Region, Grid) {
+    // Width of the tapered rim next to taller planar areas.
+    // The flat tip needs a pocket shallower than the cone itself.
+    let cone = tool.cone_angle.to_radians().tan() * 0.4;
+    // Planar layers may end up to 2/3 of a layer above the surface.
+    let round_up = dz * 0.67;
+    let rim = tool.tip_radius + 0.25 + (depth + round_up) / cone + g.cell;
     let reach = (tool.head_radius / g.cell).ceil() as isize;
     let stride = (reach / 12).max(1) as usize;
-    let ok = |i: usize, j: usize| -> bool {
+    let ok = |i: usize, j: usize, mask: &[bool]| -> bool {
         let h = g.h[j * g.nx + i];
         if !(h.is_finite() && h > base + depth) {
             return false;
@@ -616,7 +638,13 @@ fn shell_region(g: &Grid, slope: f64, tool: &ToolShape, base: f64, depth: f64) -
                 return true;
             }
             let r = (a as f64).hypot(b as f64) * g.cell;
-            g.h[y as usize * g.nx + x as usize] - h <= tool.clearance(r) + r.min(1.0) * slope + 0.05
+            let k = y as usize * g.nx + x as usize;
+            // When the lowest shell prints, everything outside the shell area already
+            // stands at full height; inside, the body may exceed its floor by one layer.
+            // Closer than the rim, the taper takes care of it.
+            let ahead = if r < rim { 0.0 } else if mask[k] { dz } else { depth + round_up };
+            let brush = r.min(1.0) * slope * if r < rim { 1.0 } else { 0.0 };
+            g.h[k] - h + ahead <= tool.clearance(r) + brush + 0.05
         };
         for b in -near..=near {
             for a in -near..=near {
@@ -628,12 +656,20 @@ fn shell_region(g: &Grid, slope: f64, tool: &ToolShape, base: f64, depth: f64) -
         (-reach..=reach).step_by(stride).all(|b| (-reach..=reach).step_by(stride).all(|a| test(a, b)))
     };
     use rayon::prelude::*;
-    let mask: Vec<f64> =
-        (0..g.h.len()).into_par_iter().map(|k| if ok(k % g.nx, k / g.nx) { 1.0 } else { -1.0 }).collect();
+    // Each excluded cell becomes a taller obstacle for its neighbours, so repeat until stable.
+    let mut mask = vec![true; g.h.len()];
+    loop {
+        let next: Vec<bool> = (0..g.h.len()).into_par_iter().map(|k| mask[k] && ok(k % g.nx, k / g.nx, &mask)).collect();
+        if next == mask {
+            break;
+        }
+        mask = next;
+    }
+    let mask: Vec<f64> = mask.into_iter().map(|m| if m { 1.0 } else { -1.0 }).collect();
     let r = level_region_grid(&Grid { h: mask, ..g.clone() });
     // Flat tops gain nothing from curved shells; keep islands that really slope.
     let r = opening(&r, 1.0);
-    islands(&r)
+    let r: Region = islands(&r)
         .into_iter()
         .filter(|isl| {
             let b = BBox2::of(isl);
@@ -650,7 +686,32 @@ fn shell_region(g: &Grid, slope: f64, tool: &ToolShape, base: f64, depth: f64) -
             hi - lo > 0.15
         })
         .flatten()
-        .collect()
+        .collect();
+    let inside: Vec<bool> = (0..g.h.len()).into_par_iter().map(|k| contains(&r, g.pos(k % g.nx, k / g.nx))).collect();
+    let n = (rim / g.cell).ceil() as isize;
+    let taper = |k: usize| -> f64 {
+        let (i, j) = ((k % g.nx) as isize, (k / g.nx) as isize);
+        let mut d = depth;
+        if !inside[k] {
+            return d;
+        }
+        for b in -n..=n {
+            for a in -n..=n {
+                let (x, y) = (i + a, j + b);
+                if x < 0 || y < 0 || x >= g.nx as isize || y >= g.ny as isize {
+                    continue;
+                }
+                let q = y as usize * g.nx + x as usize;
+                let dist = ((a as f64).hypot(b as f64) - 0.5) * g.cell;
+                if !inside[q] && g.h[q].is_finite() && dist < rim {
+                    d = d.min((dist - tool.tip_radius - 0.25).max(0.0) * cone + g.h[k] - g.h[q] - round_up);
+                }
+            }
+        }
+        d.max(0.0)
+    };
+    let h = (0..g.h.len()).into_par_iter().map(taper).collect();
+    (r, Grid { h, ..g.clone() })
 }
 
 #[cfg(test)]
@@ -685,7 +746,7 @@ mod tests {
         let m = shapes::dome(40.0, 6.0, 3.0);
         let spec = FieldSpec { mode: FieldMode::TopSurface, ..Default::default() };
         let f = Field::build(&spec, &m, &ToolShape::default(), 0.6, 0.0, 4, 0.2);
-        let (r, ..) = f.shell.as_ref().unwrap();
+        let r = &f.shell.as_ref().unwrap().region;
         assert!(area(r) > 1000.0, "{}", area(r));
         let ls = f.layers(&m, 0.2, &|_| 0.2);
         let bb = BBox2 { min: p2(0., 0.), max: p2(40., 40.) };

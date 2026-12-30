@@ -56,9 +56,11 @@ Lengths mm, angles degrees, forces N, stresses MPa. Slots are 1-based. Binary ar
 | `model.duplicate` / `model.remove` | `{id}` | `[Object]` |
 | `model.arrange` | | `[Object]` |
 | `model.orient` | `{id, triangle?}` lay that face down, or automatic | `Object` |
+| `model.faces` | `{id}` | flat faces, largest first: `[{area_mm2, normal, pick: Pick}]` |
 | `slice.run` | | `Summary` |
 | `slice.summary` | | last `Summary` or null |
 | `slice.preview` | | see below |
+| `slice.image` | `{view?: iso/top/front/side/section, layer?, size?}` | `{mime, data: base64 PNG}` |
 | `slice.export` | `{path}` ending `.gcode` or `.gcode.3mf` | `{path, bytes}` |
 | `strength.analyze` | `LoadCase` | `StrengthReport` |
 | `strength.sweep` | `LoadCase` + `{angles?: [..], azimuths?: [..]}` | `{rows: [{angle, azimuth, mode, safety_factor, printable, limited_angle}], best}` |

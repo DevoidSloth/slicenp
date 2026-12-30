@@ -1,0 +1,846 @@
+//! Stateful JSON API shared by the desktop app, the CLI and the MCP server.
+//! See docs/architecture.md for the method table.
+
+use crate::gcode::{self, Cmd, Output};
+use crate::geom::*;
+use crate::mesh::{self, cross, dot, normalize, sub, Mesh, V3};
+use crate::plan::{self, Change, Job, Object, Progress, Role};
+use crate::profiles::{Catalog, Preset, Raw};
+use crate::settings::{Filament, Printer, Process};
+use crate::{strength, threemf, Error, Result};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Transform {
+    /// Centre of the footprint on the plate.
+    pub translate: [f64; 2],
+    pub rotate: [f64; 3],
+    pub scale: [f64; 3],
+}
+impl Default for Transform {
+    fn default() -> Self {
+        Transform { translate: [0.0; 2], rotate: [0.0; 3], scale: [1.0; 3] }
+    }
+}
+
+#[derive(Clone)]
+struct Item {
+    id: u32,
+    name: String,
+    slot: u8,
+    /// Centred on the origin, before the transform.
+    mesh: Arc<Mesh>,
+    t: Transform,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Overrides {
+    printer: Raw,
+    process: Raw,
+    filaments: Vec<Raw>,
+}
+
+#[derive(Clone, Default)]
+struct State {
+    printer: String,
+    process: String,
+    filaments: Vec<String>,
+    over: Overrides,
+    changes: Vec<Change>,
+    /// Loads of the last analysis, reused by "Optimize for strength".
+    case: Option<strength::LoadCase>,
+    items: Vec<Item>,
+    next: u32,
+    output: Option<Arc<(Job, Output)>>,
+}
+
+pub struct Session {
+    catalog: Catalog,
+    pub pack_errors: Vec<String>,
+    state: Mutex<State>,
+    progress: Mutex<(String, f64)>,
+    cancel: AtomicBool,
+    /// One slice or analysis at a time.
+    busy: Mutex<()>,
+}
+
+fn bad(m: impl Into<String>) -> Error {
+    Error::Config(m.into())
+}
+fn arg<T: serde::de::DeserializeOwned>(p: &Value, k: &str) -> Result<T> {
+    opt(p, k)?.ok_or_else(|| bad(format!("Missing parameter '{k}'.")))
+}
+fn opt<T: serde::de::DeserializeOwned>(p: &Value, k: &str) -> Result<Option<T>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|e| bad(format!("Parameter '{k}': {e}"))),
+    }
+}
+fn f32s(it: impl Iterator<Item = f64>) -> String {
+    B64.encode(it.flat_map(|x| (x as f32).to_le_bytes()).collect::<Vec<u8>>())
+}
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic in one call must not brick the session.
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn rotation(r: &[f64; 3]) -> [[f64; 3]; 3] {
+    let (sx, cx) = r[0].to_radians().sin_cos();
+    let (sy, cy) = r[1].to_radians().sin_cos();
+    let (sz, cz) = r[2].to_radians().sin_cos();
+    // Z * Y * X
+    [
+        [cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
+        [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
+        [-sy, cy * sx, cy * cx],
+    ]
+}
+fn euler(m: &[[f64; 3]; 3]) -> [f64; 3] {
+    let sy = -m[2][0];
+    let r = if sy.abs() < 0.999_999 {
+        [m[2][1].atan2(m[2][2]), sy.asin(), m[1][0].atan2(m[0][0])]
+    } else {
+        [0.0, sy.signum() * std::f64::consts::FRAC_PI_2, (-m[0][1]).atan2(m[1][1])]
+    };
+    r.map(f64::to_degrees)
+}
+fn mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
+}
+/// Rotation that turns unit vector `d` to point straight down.
+fn to_down(d: V3) -> [[f64; 3]; 3] {
+    let t = [0.0, 0.0, -1.0];
+    let v = cross(d, t);
+    let c = dot(d, t);
+    if c < -0.999_999 {
+        return [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]];
+    }
+    let k = 1.0 / (1.0 + c);
+    let [x, y, z] = v;
+    [
+        [1.0 - k * (y * y + z * z), k * x * y - z, k * x * z + y],
+        [k * x * y + z, 1.0 - k * (x * x + z * z), k * y * z - x],
+        [k * x * z - y, k * y * z + x, 1.0 - k * (x * x + y * y)],
+    ]
+}
+
+impl Item {
+    fn world(&self) -> Mesh {
+        let r = rotation(&self.t.rotate);
+        let s = self.t.scale;
+        let m: [f64; 12] = std::array::from_fn(|i| if i % 4 == 3 { 0.0 } else { r[i / 4][i % 4] * s[i % 4] });
+        let mut w = (*self.mesh).clone();
+        w.transform(&m);
+        w.place(self.t.translate);
+        w
+    }
+    fn json(&self) -> Value {
+        json!({"id": self.id, "name": self.name, "slot": self.slot, "info": self.world().info(), "transform": self.t})
+    }
+}
+
+impl Session {
+    pub fn new(pack_dirs: Vec<PathBuf>) -> Session {
+        let dirs: Vec<&FsPath> = pack_dirs.iter().map(|p| p.as_path()).collect();
+        let (catalog, pack_errors) = Catalog::load(&dirs);
+        let s = Session { catalog, pack_errors, state: Default::default(), progress: Default::default(), cancel: AtomicBool::new(false), busy: Mutex::new(()) };
+        {
+            let mut st = lock(&s.state);
+            st.next = 1;
+            st.printer = "native/Bambu Lab/P1S 0.4".into();
+            s.defaults(&mut st, true, true);
+        }
+        s
+    }
+
+    fn defaults(&self, st: &mut State, process: bool, filaments: bool) {
+        if process {
+            st.process = self.catalog.processes(&st.printer).into_iter().find(|p| p.default).map_or("native/process/Balanced".into(), |p| p.id);
+        }
+        if filaments {
+            let l = self.catalog.filaments(&st.printer);
+            let id = l.iter().find(|f| f.default).or(l.iter().find(|f| f.kind == "PLA")).map_or("native/filament/PLA".into(), |f| f.id.clone());
+            let n = st.filaments.len().max(1);
+            // Built-in filaments work on every printer; keep those.
+            st.filaments.resize(n, id.clone());
+            st.filaments.iter_mut().filter(|f| !f.starts_with("native/")).for_each(|f| *f = id.clone());
+        }
+    }
+
+    fn resolve(&self, st: &State) -> Result<(Preset<Printer>, Preset<Process>, Vec<Preset<Filament>>)> {
+        fn over<T>(p: &mut Preset<T>, o: &Raw, apply: impl Fn(&mut T, &Raw) -> Vec<String>) -> Result<()> {
+            let bad_keys = apply(&mut p.settings, o);
+            if let Some(k) = bad_keys.first() {
+                return Err(bad(format!("Setting '{k}' does not exist or does not accept {}.", o[k])));
+            }
+            p.raw.extend(o.clone());
+            Ok(())
+        }
+        let mut pr = self.catalog.printer(&st.printer)?;
+        over(&mut pr, &st.over.printer, |s, m| s.apply(m))?;
+        let mut ps = self.catalog.process(&st.process, &pr.settings)?;
+        over(&mut ps, &st.over.process, |s, m| s.apply(m))?;
+        let mut fs = vec![];
+        for (i, f) in st.filaments.iter().enumerate() {
+            let mut f = self.catalog.filament(f, &pr.settings.curr_bed_type)?;
+            // A visible difference between slots until the user picks colors.
+            const C: [&str; 8] = ["#2F7FD0", "#E8743B", "#3FA66B", "#D9B43A", "#8C5BB5", "#D1495B", "#E6E6E6", "#3A3A3A"];
+            f.settings.filament_colour = C[i % C.len()].into();
+            if let Some(o) = st.over.filaments.get(i) {
+                over(&mut f, o, |s, m| s.apply(m))?;
+            }
+            fs.push(f);
+        }
+        Ok((pr, ps, fs))
+    }
+
+    fn job(&self, st: &State) -> Result<Job> {
+        let (printer, process, filaments) = self.resolve(st)?;
+        Ok(Job {
+            printer,
+            process,
+            filaments,
+            objects: st.items.iter().map(|i| Object { name: i.name.clone(), mesh: i.world(), slot: i.slot }).collect(),
+            changes: st.changes.clone(),
+        })
+    }
+
+    fn project(&self, st: &State) -> Result<Value> {
+        let (p, q, f) = self.resolve(st)?;
+        Ok(json!({
+            "printer": st.printer, "process": st.process, "filaments": st.filaments, "overrides": st.over,
+            "resolved": {"printer": p.settings.to_map(), "process": q.settings.to_map(), "filaments": f.iter().map(|f| f.settings.to_map()).collect::<Vec<_>>()},
+            "changes": st.changes, "objects": objects(st),
+        }))
+    }
+
+    fn set(&self, p: &Value) -> Result<Value> {
+        let mut st = lock(&self.state).clone();
+        let (process, filaments): (Option<String>, Option<Vec<String>>) = (opt(p, "process")?, opt(p, "filaments")?);
+        if let Some(x) = opt::<String>(p, "printer")? {
+            if x != st.printer {
+                self.catalog.printer(&x)?;
+                st.printer = x;
+                st.over.printer.clear();
+                self.defaults(&mut st, process.is_none(), filaments.is_none());
+                let (pr, ..) = self.resolve(&State { over: Default::default(), ..st.clone() })?;
+                recentre(&mut st, &pr.settings);
+            }
+        }
+        if let Some(x) = process {
+            if x != st.process {
+                st.process = x;
+                st.over.process.clear();
+            }
+        }
+        if let Some(x) = filaments {
+            if x.is_empty() || x.len() > 64 {
+                return Err(bad("Set between 1 and 64 filaments."));
+            }
+            for (i, id) in x.iter().enumerate() {
+                // A different preset drops that slot's overrides except its color.
+                if st.filaments.get(i).is_some_and(|o| o != id) {
+                    if let Some(o) = st.over.filaments.get_mut(i) {
+                        o.retain(|k, _| k == "filament_colour");
+                    }
+                }
+            }
+            st.over.filaments.truncate(x.len());
+            st.filaments = x;
+            let n = st.filaments.len() as u8;
+            st.items.iter_mut().for_each(|i| i.slot = i.slot.min(n));
+        }
+        if let Some(o) = p.get("overrides") {
+            if let Some(x) = opt(o, "printer")? {
+                st.over.printer = x;
+            }
+            if let Some(x) = opt(o, "process")? {
+                st.over.process = x;
+            }
+            if let Some(x) = opt(o, "filaments")? {
+                st.over.filaments = x;
+            }
+        }
+        if let Some(mut x) = opt::<Vec<Change>>(p, "changes")? {
+            if x.iter().any(|c| !c.z.is_finite() || c.slot == Some(0)) {
+                return Err(bad("A change needs a height and a slot of 1 or more."));
+            }
+            x.sort_by(|a, b| a.z.total_cmp(&b.z));
+            st.changes = x;
+        }
+        let r = self.project(&st)?;
+        st.output = None;
+        *lock(&self.state) = st;
+        Ok(r)
+    }
+
+    fn edit<T>(&self, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+        let mut st = lock(&self.state);
+        let r = f(&mut st)?;
+        st.output = None;
+        Ok(r)
+    }
+
+    fn load(&self, p: &Value) -> Result<Value> {
+        let (name, data) = match opt::<String>(p, "path")? {
+            Some(f) => (f.clone(), std::fs::read(&f).map_err(|e| bad(format!("Cannot read {f}: {e}")))?),
+            None => (arg(p, "name")?, B64.decode(arg::<String>(p, "data")?).map_err(|_| bad("The file data is not valid base64."))?),
+        };
+        let parts = mesh::load(&name, &data)?;
+        let bed = self.resolve(&lock(&self.state))?.0.settings;
+        self.edit(|st| {
+            let c = [bed.bed_origin_x + bed.bed_x / 2.0, bed.bed_origin_y + bed.bed_y / 2.0];
+            let had = !st.items.is_empty();
+            // Parts of one file keep their relative placement.
+            let mut all = BBox2::EMPTY;
+            for p in &parts {
+                let (lo, hi) = p.mesh.bounds();
+                all.add(p2(lo[0], lo[1]));
+                all.add(p2(hi[0], hi[1]));
+            }
+            let mid = all.center();
+            let slots = st.filaments.len() as u8;
+            for p in parts {
+                let mut m = p.mesh;
+                let (lo, hi) = m.bounds();
+                let o: V3 = std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0);
+                m.map(|v| sub(v, o));
+                m.paint.iter_mut().filter(|x| **x > slots).for_each(|x| *x = 0);
+                st.items.push(Item {
+                    id: st.next,
+                    name: p.name,
+                    slot: p.slot.unwrap_or(1).clamp(1, slots),
+                    mesh: Arc::new(m),
+                    t: Transform { translate: [c[0] + o[0] - mid.x, c[1] + o[1] - mid.y], ..Default::default() },
+                });
+                st.next += 1;
+            }
+            if had {
+                arrange(st, &bed);
+            }
+            Ok(json!(objects(st)))
+        })
+    }
+
+    /// Runs a long job with progress and cancellation.
+    fn run<T>(&self, f: impl FnOnce(&Progress) -> Result<T>) -> Result<T> {
+        let _one = self.busy.try_lock().map_err(|_| bad("Another calculation is still running."))?;
+        self.cancel.store(false, Ordering::Relaxed);
+        let report = |s: &str, x: f64| *lock(&self.progress) = (s.to_string(), x);
+        let r = f(&Progress { cancel: &self.cancel, report: &report });
+        *lock(&self.progress) = (String::new(), 0.0);
+        r
+    }
+
+    fn slice(&self) -> Result<Value> {
+        let st = lock(&self.state).clone();
+        let mut job = self.job(&st)?;
+        let auto = if job.process.settings.np_auto_strength {
+            let case = st.case.clone().ok_or_else(|| bad("\"Optimize for strength\" needs to know the loads. Set them in the strength view, or turn the setting off."))?;
+            Some((self.subject(&json!({"object": case.object}))?, case))
+        } else {
+            None
+        };
+        let (job, out) = self.run(|pr| {
+            let mut note = None;
+            if let Some(((mesh, sub), case)) = &auto {
+                let ctl = strength::Control::new(pr.cancel, pr.report);
+                let r = strength::optimize(setup(mesh, sub), &strength::OptimizeParams { case: case.clone(), ..Default::default() }, &ctl)?;
+                r.best.apply(&mut job.process.settings);
+                note = Some(format!("Strength optimizer: predicted safety factor {:.2}, up from {:.2}.", r.best.safety_factor, r.baseline.safety_factor));
+            }
+            let p = plan::plan(&job, pr)?;
+            let mut o = gcode::write(&job, &p, pr)?;
+            o.summary.warnings.extend(note);
+            Ok((job, o))
+        })?;
+        let s = json!(out.summary);
+        lock(&self.state).output = Some(Arc::new((job, out)));
+        Ok(s)
+    }
+    fn output(&self) -> Result<Arc<(Job, Output)>> {
+        lock(&self.state).output.clone().ok_or_else(|| bad("Slice the model first."))
+    }
+
+    fn preview(&self) -> Result<Value> {
+        let o = self.output()?;
+        let o = &o.1;
+        let mut pos = o.start;
+        let (mut a, mut b, mut w, mut h, mut v) = (vec![], vec![], vec![], vec![], vec![]);
+        let (mut role, mut slot, mut layer) = (vec![], vec![], vec![]);
+        for c in &o.cmds {
+            let Cmd::Move(m) = c else { continue };
+            if m.to != pos {
+                a.extend(pos);
+                b.extend(m.to);
+                w.push(m.w as f64);
+                h.push(m.h as f64);
+                v.push(m.f);
+                role.push(m.role as u8);
+                slot.push(m.slot);
+                layer.extend(m.layer.to_le_bytes());
+            }
+            pos = m.to;
+        }
+        Ok(json!({
+            "count": role.len(), "start": f32s(a.into_iter()), "end": f32s(b.into_iter()), "width": f32s(w.into_iter()), "height": f32s(h.into_iter()),
+            "speed": f32s(v.into_iter()), "role": B64.encode(role), "slot": B64.encode(slot), "layer": B64.encode(layer), "roles": Role::NAMES, "layer_z": o.layer_z,
+        }))
+    }
+
+    fn export(&self, path: &str) -> Result<Value> {
+        let o = self.output()?;
+        let (job, out) = (&o.0, &o.1);
+        if !out.summary.can_export {
+            return Err(bad("The toolpath collides with the print, so it was not exported. Lower the slope or correct the toolhead clearance."));
+        }
+        let l = path.to_lowercase();
+        let bytes = if l.ends_with(".3mf") {
+            if !job.printer.settings.is_bambu() {
+                return Err(bad("Only Bambu Lab printers use .gcode.3mf. Export .gcode instead."));
+            }
+            let bb = job.objects.iter().fold(BBox2::EMPTY, |mut b, o| {
+                let (lo, hi) = o.mesh.bounds();
+                b.add(p2(lo[0], lo[1]));
+                b.add(p2(hi[0], hi[1]));
+                b
+            });
+            let filaments = out
+                .summary
+                .filament
+                .iter()
+                .map(|u| {
+                    let f = &job.filaments[u.slot as usize - 1].settings;
+                    threemf::FilamentUse { slot: u.slot as usize, kind: &f.filament_type, color: &f.filament_colour, mm: u.mm, g: u.g }
+                })
+                .collect();
+            threemf::package(
+                &out.gcode,
+                &threemf::PlateMeta {
+                    printer_model: &job.printer.settings.printer_model,
+                    nozzle: job.printer.settings.nozzle_diameter,
+                    bed_type: &job.printer.settings.curr_bed_type,
+                    time_s: out.summary.time_s,
+                    weight_g: out.summary.filament.iter().map(|f| f.g).sum(),
+                    filaments,
+                    objects: job.objects.iter().map(|o| o.name.clone()).collect(),
+                    bbox: [bb.min.x, bb.min.y, bb.max.x, bb.max.y],
+                    layers: out.summary.layers,
+                    thumbnail_png: None,
+                },
+            )?
+        } else if l.ends_with(".gcode") {
+            out.gcode.clone().into_bytes()
+        } else {
+            return Err(bad("Use a file name ending in .gcode or .gcode.3mf."));
+        };
+        std::fs::write(path, &bytes).map_err(|e| bad(format!("Cannot write {path}: {e}")))?;
+        Ok(json!({"path": path, "bytes": bytes.len()}))
+    }
+
+    /// Mesh under analysis with its settings.
+    fn subject(&self, p: &Value) -> Result<(Mesh, Job)> {
+        let st = lock(&self.state).clone();
+        let id: Option<u32> = opt(p, "object")?;
+        let it = match id {
+            Some(i) => st.items.iter().find(|x| x.id == i),
+            None => st.items.first(),
+        };
+        let it = it.ok_or_else(|| bad("Add a model first."))?;
+        let mut job = self.job(&st)?;
+        let f = job.filaments[it.slot as usize - 1].clone();
+        job.filaments = vec![f];
+        Ok((it.world(), job))
+    }
+
+    fn strength(&self, method: &str, p: &Value) -> Result<Value> {
+        let (mesh, job) = self.subject(p)?;
+        let case: strength::LoadCase = serde_json::from_value(p.clone()).map_err(|e| bad(format!("Loads: {e}")))?;
+        let parse = |e: serde_json::Error| bad(format!("Parameters: {e}"));
+        let r = self.run(|pr| {
+            let ctl = strength::Control::new(pr.cancel, pr.report);
+            let s = setup(&mesh, &job);
+            Ok(match method {
+                "strength.analyze" => json!(strength::analyze(s, &case, &ctl)?),
+                "strength.sweep" => json!(strength::sweep(s, &serde_json::from_value(p.clone()).map_err(parse)?, &ctl)?),
+                _ => {
+                    let q: strength::OptimizeParams = serde_json::from_value(p.clone()).map_err(parse)?;
+                    let r = strength::optimize(s, &q, &ctl)?;
+                    if q.apply {
+                        let mut ps = job.process.settings.clone();
+                        r.best.apply(&mut ps);
+                        let (old, new) = (job.process.settings.to_map(), ps.to_map());
+                        self.edit(|st| {
+                            st.over.process.extend(new.into_iter().filter(|(k, v)| old.get(k) != Some(v)));
+                            Ok(())
+                        })?;
+                    }
+                    json!(r)
+                }
+            })
+        })?;
+        lock(&self.state).case = Some(case);
+        Ok(r)
+    }
+
+    pub fn call(&self, method: &str, p: Value) -> Result<Value> {
+        let id = |p: &Value| arg::<u32>(p, "id");
+        fn find(st: &mut State, id: u32) -> Result<&mut Item> {
+            st.items.iter_mut().find(|i| i.id == id).ok_or_else(|| bad(format!("There is no object {id}.")))
+        }
+        match method {
+            "catalog.printers" => Ok(json!(self.catalog.printers())),
+            "catalog.filaments" => Ok(json!(self.catalog.filaments(&arg::<String>(&p, "printer")?))),
+            "catalog.processes" => Ok(json!(self.catalog.processes(&arg::<String>(&p, "printer")?))),
+            "catalog.packs" => Ok(json!(self.catalog.packs())),
+            "settings.defs" => Ok(json!({"process": Process::defs(), "filament": Filament::defs(), "printer": Printer::defs()})),
+            "project.get" => self.project(&lock(&self.state).clone()),
+            "project.set" => self.set(&p),
+            "project.save" => self.save(&arg::<String>(&p, "path")?),
+            "project.open" => self.open(&arg::<String>(&p, "path")?),
+            "model.load" => self.load(&p),
+            "model.mesh" => {
+                let m = find(&mut lock(&self.state), id(&p)?)?.world();
+                Ok(json!({"positions": f32s(m.t.iter().flat_map(|t| m.tri(t)).flatten()), "paint": B64.encode(&m.paint)}))
+            }
+            "model.update" => self.edit(|st| {
+                let slots = st.filaments.len();
+                let i = find(st, id(&p)?)?;
+                if let Some(s) = opt::<u8>(&p, "slot")? {
+                    if s == 0 || s as usize > slots {
+                        return Err(bad(format!("Slot {s} is not set up.")));
+                    }
+                    i.slot = s;
+                }
+                if let Some(n) = opt(&p, "name")? {
+                    i.name = n;
+                }
+                if let Some(t) = opt::<Transform>(&p, "transform")? {
+                    if t.scale.iter().any(|s| !s.is_finite() || s.abs() < 1e-4) || t.rotate.iter().chain(&t.translate).any(|x| !x.is_finite()) {
+                        return Err(bad("The transform is not valid."));
+                    }
+                    i.t = t;
+                }
+                Ok(i.json())
+            }),
+            "model.paint" => self.edit(|st| {
+                let slot: u8 = arg(&p, "slot")?;
+                if slot as usize > st.filaments.len() {
+                    return Err(bad(format!("Slot {slot} is not set up.")));
+                }
+                let i = find(st, id(&p)?)?;
+                let m = Arc::make_mut(&mut i.mesh);
+                for t in arg::<Vec<usize>>(&p, "triangles")? {
+                    if let Some(x) = m.paint.get_mut(t) {
+                        *x = slot;
+                    }
+                }
+                Ok(i.json())
+            }),
+            "model.duplicate" => {
+                let bed = self.resolve(&lock(&self.state))?.0.settings;
+                self.edit(|st| {
+                    let mut c = find(st, id(&p)?)?.clone();
+                    c.id = st.next;
+                    st.next += 1;
+                    st.items.push(c);
+                    arrange(st, &bed);
+                    Ok(json!(objects(st)))
+                })
+            }
+            "model.remove" => self.edit(|st| {
+                let k = id(&p)?;
+                find(st, k)?;
+                st.items.retain(|i| i.id != k);
+                Ok(json!(objects(st)))
+            }),
+            "model.arrange" => {
+                let bed = self.resolve(&lock(&self.state))?.0.settings;
+                self.edit(|st| {
+                    arrange(st, &bed);
+                    Ok(json!(objects(st)))
+                })
+            }
+            "model.faces" => Ok(json!(faces(&find(&mut lock(&self.state), id(&p)?)?.world()))),
+            "slice.image" => {
+                let o = self.output()?;
+                let v: String = opt(&p, "view")?.unwrap_or("iso".into());
+                let n = opt::<usize>(&p, "size")?.unwrap_or(900).clamp(64, 2400);
+                Ok(json!({"mime": "image/png", "data": B64.encode(crate::render::view(&o.1, &v, opt(&p, "layer")?, n))}))
+            }
+            "model.orient" => self.edit(|st| {
+                let i = find(st, id(&p)?)?;
+                let w = i.world();
+                let d = match opt::<usize>(&p, "triangle")? {
+                    Some(t) => {
+                        let [a, b, c] = w.tri(w.t.get(t).ok_or_else(|| bad("There is no such triangle."))?);
+                        normalize(cross(sub(b, a), sub(c, a)))
+                    }
+                    None => best_down(&w),
+                };
+                i.t.rotate = euler(&mul(&to_down(d), &rotation(&i.t.rotate)));
+                Ok(i.json())
+            }),
+            "slice.run" => self.slice(),
+            "slice.summary" => Ok(lock(&self.state).output.as_ref().map_or(Value::Null, |o| json!(o.1.summary))),
+            "slice.preview" => self.preview(),
+            "slice.export" => self.export(&arg::<String>(&p, "path")?),
+            "strength.analyze" | "strength.sweep" | "strength.optimize" => self.strength(method, &p),
+            "progress" => {
+                let g = lock(&self.progress);
+                Ok(json!({"stage": g.0, "fraction": g.1}))
+            }
+            "cancel" => {
+                self.cancel.store(true, Ordering::Relaxed);
+                Ok(Value::Null)
+            }
+            m => Err(bad(format!("Unknown method '{m}'."))),
+        }
+    }
+
+    fn save(&self, path: &str) -> Result<Value> {
+        let st = lock(&self.state).clone();
+        let items: Vec<Value> = st
+            .items
+            .iter()
+            .map(|i| {
+                json!({"name": i.name, "slot": i.slot, "transform": i.t, "vertices": f32s(i.mesh.v.iter().flatten().copied()),
+                       "triangles": B64.encode(i.mesh.t.iter().flatten().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()), "paint": B64.encode(&i.mesh.paint)})
+            })
+            .collect();
+        let v = json!({"format": "slicenp-project", "version": 1, "printer": st.printer, "process": st.process, "filaments": st.filaments, "overrides": st.over, "changes": st.changes, "loads": st.case, "items": items});
+        std::fs::write(path, serde_json::to_vec(&v)?).map_err(|e| bad(format!("Cannot write {path}: {e}")))?;
+        Ok(json!({"path": path}))
+    }
+    fn open(&self, path: &str) -> Result<Value> {
+        let v: Value = serde_json::from_slice(&std::fs::read(path).map_err(|e| bad(format!("Cannot read {path}: {e}")))?).map_err(|_| bad("This is not a SliceNP project."))?;
+        if v["format"] != "slicenp-project" {
+            return Err(bad("This is not a SliceNP project."));
+        }
+        let raw = |v: &Value, k: &str| B64.decode(arg::<String>(v, k)?).map_err(|_| bad("The project file is damaged."));
+        let mut st = State { printer: arg(&v, "printer")?, process: arg(&v, "process")?, filaments: arg(&v, "filaments")?, over: arg(&v, "overrides")?, changes: arg(&v, "changes")?, case: opt(&v, "loads")?, next: 1, ..Default::default() };
+        for i in arg::<Vec<Value>>(&v, "items")? {
+            let f: Vec<f64> = raw(&i, "vertices")?.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64).collect();
+            let t: Vec<u32> = raw(&i, "triangles")?.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            let m = Mesh { v: f.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(), t: t.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(), paint: raw(&i, "paint")? };
+            if m.paint.len() != m.t.len() || m.t.iter().flatten().any(|&k| k as usize >= m.v.len()) || m.v.iter().flatten().any(|c| !c.is_finite()) {
+                return Err(bad("The project file is damaged."));
+            }
+            st.items.push(Item { id: st.next, name: arg(&i, "name")?, slot: arg(&i, "slot")?, mesh: Arc::new(m), t: arg(&i, "transform")? });
+            st.next += 1;
+        }
+        let r = self.project(&st)?;
+        *lock(&self.state) = st;
+        Ok(r)
+    }
+}
+
+fn objects(st: &State) -> Vec<Value> {
+    st.items.iter().map(Item::json).collect()
+}
+
+fn recentre(st: &mut State, bed: &Printer) {
+    let mut b = BBox2::EMPTY;
+    for i in &st.items {
+        let (lo, hi) = i.world().bounds();
+        b.add(p2(lo[0], lo[1]));
+        b.add(p2(hi[0], hi[1]));
+    }
+    if !b.is_empty() {
+        let d = p2(bed.bed_origin_x + bed.bed_x / 2.0, bed.bed_origin_y + bed.bed_y / 2.0) - b.center();
+        st.items.iter_mut().for_each(|i| i.t.translate = [i.t.translate[0] + d.x, i.t.translate[1] + d.y]);
+    }
+}
+
+/// Shelf packing by footprint, centred on the plate.
+fn arrange(st: &mut State, bed: &Printer) {
+    const GAP: f64 = 6.0;
+    let mut s: Vec<(usize, f64, f64)> = st
+        .items
+        .iter()
+        .enumerate()
+        .map(|(k, i)| {
+            let (lo, hi) = i.world().bounds();
+            (k, hi[0] - lo[0] + GAP, hi[1] - lo[1] + GAP)
+        })
+        .collect();
+    s.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+    let total: f64 = s.iter().map(|x| x.1 * x.2).sum();
+    let widest = s.iter().map(|x| x.1).fold(0.0, f64::max);
+    let width = (total.sqrt() * 1.15).max(widest).min(bed.bed_x.max(widest));
+    let (mut x, mut y, mut row) = (0.0, 0.0, 0.0f64);
+    let mut at = vec![];
+    for &(k, w, h) in &s {
+        if x + w > width + 1e-9 && x > 0.0 {
+            y += row;
+            (x, row) = (0.0, 0.0);
+        }
+        at.push((k, x + w / 2.0, y + h / 2.0));
+        x += w;
+        row = row.max(h);
+    }
+    for (k, x, y) in at {
+        st.items[k].t.translate = [x, y];
+    }
+    recentre(st, bed);
+}
+
+/// Flat faces of a mesh, largest first, so callers can place loads on real surfaces.
+fn faces(m: &Mesh) -> Vec<Value> {
+    let mut by: std::collections::BTreeMap<[i64; 4], (f64, V3, V3, V3)> = Default::default();
+    let mut total = 0.0;
+    for t in &m.t {
+        let [a, b, c] = m.tri(t);
+        let n = cross(sub(b, a), sub(c, a));
+        let ar = dot(n, n).sqrt() / 2.0;
+        let n = normalize(n);
+        total += ar;
+        let e = by
+            .entry([(n[0] * 100.0).round() as i64, (n[1] * 100.0).round() as i64, (n[2] * 100.0).round() as i64, (dot(n, a) * 20.0).round() as i64])
+            .or_insert((0.0, n, [f64::INFINITY; 3], [f64::NEG_INFINITY; 3]));
+        e.0 += ar;
+        for p in [a, b, c] {
+            for k in 0..3 {
+                e.2[k] = e.2[k].min(p[k]);
+                e.3[k] = e.3[k].max(p[k]);
+            }
+        }
+    }
+    let mut v: Vec<_> = by.into_values().filter(|f| f.0 > total * 0.002).collect();
+    v.sort_by(|a, b| b.0.total_cmp(&a.0));
+    v.truncate(40);
+    let r = |x: V3| x.map(|c| (c * 1000.0).round() / 1000.0);
+    v.into_iter().map(|(a, n, lo, hi)| json!({"area_mm2": (a * 100.0).round() / 100.0, "normal": r(n), "pick": {"box": {"min": r(lo), "max": r(hi)}}})).collect()
+}
+
+/// Direction that should face the bed: large contact, little overhang, low height.
+fn best_down(m: &Mesh) -> V3 {
+    let tris: Vec<(V3, f64, V3)> = m
+        .t
+        .iter()
+        .map(|t| {
+            let [a, b, c] = m.tri(t);
+            let n = cross(sub(b, a), sub(c, a));
+            let ar = dot(n, n).sqrt() / 2.0;
+            (normalize(n), ar, std::array::from_fn(|k| (a[k] + b[k] + c[k]) / 3.0))
+        })
+        .collect();
+    let mut by: std::collections::HashMap<[i32; 3], (f64, V3)> = Default::default();
+    for (n, a, _) in &tris {
+        let e = by.entry(n.map(|x| (x * 50.0).round() as i32)).or_insert((0.0, *n));
+        e.0 += a;
+    }
+    let mut c: Vec<(f64, V3)> = by.into_values().collect();
+    c.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.partial_cmp(&b.1).unwrap()));
+    c.truncate(24);
+    let mut c: Vec<V3> = c.into_iter().map(|x| x.1).collect();
+    // The current orientation wins ties.
+    c.insert(0, [0.0, 0.0, -1.0]);
+    c.extend([[1., 0., 0.], [-1., 0., 0.], [0., 1., 0.], [0., -1., 0.], [0., 0., 1.]]);
+    let score = |d: V3| {
+        let h: Vec<f64> = m.v.iter().map(|v| dot(*v, d)).collect();
+        let floor = h.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let top = h.iter().cloned().fold(f64::INFINITY, f64::min);
+        let (mut contact, mut over) = (0.0, 0.0);
+        for (n, a, c) in &tris {
+            let f = dot(*n, d);
+            if f > 0.99 && floor - dot(*c, d) < 0.05 {
+                contact += a;
+            } else if f > 0.7 {
+                over += a * f;
+            }
+        }
+        over - 0.5 * contact + 0.02 * (floor - top) * (floor - top) + if contact < 10.0 { 1e4 } else { 0.0 }
+    };
+    let mut best = (score(c[0]) - 1e-3, c[0]);
+    for d in &c[1..] {
+        let s = score(*d);
+        if s < best.0 - 1e-6 {
+            best = (s, *d);
+        }
+    }
+    best.1
+}
+
+fn setup<'a>(mesh: &'a Mesh, job: &'a Job) -> strength::Setup<'a> {
+    strength::Setup { mesh, process: &job.process.settings, filament: &job.filaments[0].settings, printer: &job.printer.settings }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::shapes;
+    fn with(m: &Mesh) -> Session {
+        let s = Session::new(vec![]);
+        s.call("model.load", json!({"name": "a.stl", "data": B64.encode(m.to_stl())})).unwrap();
+        s
+    }
+    #[test]
+    fn edit_slice_and_export_round_trip() {
+        let s = with(&shapes::cuboid(20., 10., 5.));
+        let p = s.call("project.get", json!({})).unwrap();
+        assert_eq!(p["objects"][0]["info"]["watertight"], true);
+        s.call("project.set", json!({"overrides": {"process": {"np_mode": "wave", "wall_loops": 2}}})).unwrap();
+        assert!(s.call("slice.export", json!({"path": "x.gcode"})).is_err());
+        let sum = s.call("slice.run", json!({})).unwrap();
+        assert!(sum["can_export"].as_bool().unwrap());
+        let pv = s.call("slice.preview", json!({})).unwrap();
+        let n = pv["count"].as_u64().unwrap() as usize;
+        assert_eq!(B64.decode(pv["start"].as_str().unwrap()).unwrap().len(), n * 12);
+        assert_eq!(B64.decode(pv["layer"].as_str().unwrap()).unwrap().len(), n * 4);
+        let dir = std::env::temp_dir().join(format!("slicenp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("p.snp");
+        s.call("project.save", json!({"path": f})).unwrap();
+        let t = Session::new(vec![]);
+        let q = t.call("project.open", json!({"path": f})).unwrap();
+        assert_eq!(q["overrides"]["process"]["np_mode"], "wave");
+        assert_eq!(q["objects"][0]["info"]["triangles"], 12);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn bad_values_are_rejected_without_changing_state() {
+        let s = with(&shapes::cuboid(20., 10., 5.));
+        let e = s.call("project.set", json!({"overrides": {"process": {"np_mode": "spiky"}}})).unwrap_err().to_string();
+        assert!(e.contains("np_mode"), "{e}");
+        assert_eq!(s.call("project.get", json!({})).unwrap()["resolved"]["process"]["np_mode"], "planar");
+        assert!(s.call("model.update", json!({"id": 1, "slot": 4})).is_err());
+        assert!(s.call("nope", json!({})).is_err());
+    }
+    #[test]
+    fn orient_lays_a_bracket_flat_and_faces_work() {
+        let mut m = shapes::l_bracket(40., 30., 10., 6.);
+        m.map(|p| {
+            let (s, c) = 0.5f64.sin_cos();
+            [p[0], p[1] * c - p[2] * s, p[1] * s + p[2] * c]
+        });
+        let s = with(&m);
+        let o = s.call("model.orient", json!({"id": 1})).unwrap();
+        let z = o["info"]["size"][2].as_f64().unwrap();
+        assert!([6.0, 10.0, 30.0, 40.0].iter().any(|t| (z - t).abs() < 0.01), "{z}");
+        let r = [[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]];
+        assert!((euler(&r)[2] - 90.0).abs() < 1e-9);
+    }
+    #[test]
+    fn arrange_separates_copies() {
+        let s = with(&shapes::cuboid(30., 30., 5.));
+        for _ in 0..5 {
+            s.call("model.duplicate", json!({"id": 1})).unwrap();
+        }
+        let o = s.call("model.arrange", json!({})).unwrap();
+        let b: Vec<(V3, V3)> = o.as_array().unwrap().iter().map(|o| (serde_json::from_value(o["info"]["min"].clone()).unwrap(), serde_json::from_value(o["info"]["max"].clone()).unwrap())).collect();
+        for i in 0..b.len() {
+            for j in 0..i {
+                let overlap = (0..2).all(|k| b[i].0[k] < b[j].1[k] + 5.0 && b[j].0[k] < b[i].1[k] + 5.0);
+                assert!(!overlap);
+            }
+        }
+    }
+}
