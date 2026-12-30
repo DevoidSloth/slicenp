@@ -122,8 +122,9 @@ pub fn sweep(setup: Setup, p: &SweepParams, ctl: &Control) -> Result<SweepReport
         }
     }
     let rows: Vec<SweepRow> = rows.into_iter().map(|r| r.0).collect();
-    // On ties prefer the gentler request, starting from planar.
-    let best = rows.iter().filter(|r| r.verified).fold(&rows[0], |b, r| if r.safety_factor > b.safety_factor * 1.0001 { r } else { b }).clone();
+    // Curving layers must pay for itself; on ties prefer the gentler request.
+    let top = rows[1..].iter().filter(|r| r.verified).reduce(|b, r| if r.safety_factor > b.safety_factor * 1.0001 { r } else { b });
+    let best = top.filter(|r| r.safety_factor > rows[0].safety_factor * (1.0 + MIN_GAIN)).unwrap_or(&rows[0]).clone();
     let mut notes = model.vox.warnings.clone();
     let cut = rows.iter().filter(|r| !r.printable).count();
     if cut > 0 {
@@ -456,7 +457,9 @@ pub fn optimize(setup: Setup, p: &OptimizeParams, ctl: &Control) -> Result<Optim
 
     let mut notes = model.vox.warnings.clone();
     notes.push("Safety factors are model predictions from estimated material data, not measurements. Test critical parts.".into());
-    let win = candidates.iter().find(|c| c.converged && baseline.converged && c.safety_factor > baseline.safety_factor * (1.0 + MIN_GAIN));
+    let top = candidates.iter().find(|c| c.converged && baseline.converged && c.safety_factor > baseline.safety_factor * (1.0 + MIN_GAIN));
+    // A new layer shape that adds next to nothing is not worth printing.
+    let win = top.map(|t| candidates.iter().find(|c| c.converged && c.field == base_spec && c.safety_factor * (1.0 + MIN_GAIN) > t.safety_factor).unwrap_or(t));
     let best = win.unwrap_or(&baseline);
     let gain = best.safety_factor / baseline.safety_factor - 1.0;
     if win.is_none() {
@@ -467,19 +470,25 @@ pub fn optimize(setup: Setup, p: &OptimizeParams, ctl: &Control) -> Result<Optim
             notes.push("The infill pattern was chosen from estimated coefficients; differences between similar patterns are uncertain.".into());
         }
     }
-    let shape_gain = candidates.iter().find(|c| c.settings.is_empty()).map_or(0.0, |c| c.safety_factor / baseline.safety_factor - 1.0);
+    let shape_gain = candidates.iter().filter(|c| c.settings.is_empty()).map(|c| c.safety_factor / baseline.safety_factor - 1.0).fold(0.0, f64::max);
     if win.is_some() && best.field != base_spec && shape_gain < 0.05 {
         notes.push(format!("Layer shape alone changes strength by {:+.0}%. Most of the gain comes from walls and infill.", shape_gain * 100.0));
     }
     let turned = orientations[2..].iter().max_by(|a, b| a.safety_factor.total_cmp(&b.safety_factor)).unwrap();
     // Compare on the coarse grid that produced the orientation figures.
-    if turned.safety_factor / quick.verdict.safety() > (1.0 + gain) * 1.05 {
-        notes.push(format!(
-            "Turning the part so its {} side points up would do more: about {:+.0}% with planar layers and unchanged settings. Check overhangs and bed contact first.",
-            json!(turned.up).as_str().unwrap_or(""),
-            (turned.safety_factor / quick.verdict.safety() - 1.0) * 100.0
-        ));
+    let turn_gain = turned.safety_factor / quick.verdict.safety() - 1.0;
+    if 1.0 + turn_gain > (1.0 + shape_gain) * 1.05 {
+        notes.insert(
+            0,
+            format!(
+                "Turn the part first: with its {} side up and planar layers it is predicted about {:.0}% stronger, against {:.0}% from reshaping layers in this orientation. Check overhangs and bed contact.",
+                json!(turned.up).as_str().unwrap_or(""),
+                turn_gain * 100.0,
+                shape_gain * 100.0
+            ),
+        );
     }
+    notes.extend(material_note(setup.filament));
     let best = Best { field: best.field.clone(), settings: best.settings.clone(), safety_factor: best.safety_factor };
     ctl.part("Verifying", 0.99, 1.0).step(1.0);
     Ok(OptimizeReport { baseline, candidates, best, gain, orientations, notes })

@@ -277,6 +277,8 @@ fn optimizer_gains_from_tilt_and_never_regresses() {
     let case = LoadCase { voxel: Some(1.25), ..pull(Face::NegZ, Face::PosZ, [0.0, 0.0, 500.0]) };
     let o = quiet(|c| optimize(setup, &OptimizeParams { case: case.clone(), ..Default::default() }, c)).unwrap();
     println!("{}", serde_json::to_string_pretty(&o).unwrap());
+    // Lying down, the same column carries the load along its layers.
+    assert!(o.notes[0].contains("Turn the part first"), "{:?}", o.notes);
     assert!(o.gain > 0.05 && o.best.field.mode != FieldMode::Planar, "{}", o.gain);
     let mut q = p.clone();
     o.best.apply(&mut q);
@@ -331,4 +333,12 @@ fn timing() {
             format!("gain {:.3}{}\n    {:?}\n    {:?}", o.gain, c.concat(), o.orientations.iter().map(|o| (o.up, o.safety_factor)).collect::<Vec<_>>(), o.notes)
         });
     }
+}
+
+#[test]
+fn generic_material_data_is_flagged() {
+    let mut f = crate::materials::by_kind("PETG").filament();
+    assert!(material_note(&f).unwrap().contains("factor of two"));
+    f.mech_s_z = 21.3;
+    assert!(material_note(&f).is_none());
 }

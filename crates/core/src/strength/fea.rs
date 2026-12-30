@@ -576,63 +576,88 @@ pub struct Solved {
     pub converged: bool,
 }
 
-const TOLERANCE: f64 = 1e-6;
+pub const TOLERANCE: f64 = 1e-6;
 const MAX_ITERATIONS: usize = 1500;
 
 pub fn solve(p: &Problem, guess: Option<&[f64]>, ctl: &Control) -> Result<Solved> {
-    let ke: Vec<[f64; 576]> = p.elements.iter().map(|e| *e.ke).collect();
-    let op = Op::new(p.coord, p.nodes, p.mat, p.scale, ke, p.fixed.to_vec());
-    let mut mg = Multigrid::new(p.n, p.coord, p.nodes, p.node_coord, p.mat, p.scale, p.elements, p.fixed);
-    ctl.check()?;
-    let len = p.force.len();
-    let mut r = p.force.to_vec();
-    for (v, _) in p.fixed.iter().enumerate().filter(|x| *x.1) {
-        r[v * 3..v * 3 + 3].fill(0.0);
+    System::new(p).solve(p.force, guess, TOLERANCE, ctl)
+}
+
+/// Assembled operator and preconditioner, reusable for several load vectors.
+pub struct System {
+    op: Op<f64>,
+    mg: Multigrid,
+}
+
+impl System {
+    pub fn new(p: &Problem) -> System {
+        let ke: Vec<[f64; 576]> = p.elements.iter().map(|e| *e.ke).collect();
+        System {
+            op: Op::new(p.coord, p.nodes, p.mat, p.scale, ke, p.fixed.to_vec()),
+            mg: Multigrid::new(p.n, p.coord, p.nodes, p.node_coord, p.mat, p.scale, p.elements, p.fixed),
+        }
     }
-    let goal = dot(&r, &r).sqrt() * TOLERANCE;
-    let mut q = vec![0.0; len];
-    let mut u = guess.filter(|g| g.len() == len).map_or_else(|| vec![0.0; len], <[f64]>::to_vec);
-    if guess.is_some() {
-        op.apply(&u, &mut q);
-        zip(&mut r, &q, |a, b| *a -= b);
+    /// Internal forces of a displacement field; zero at fixed nodes.
+    pub fn internal_force(&self, u: &[f64]) -> Vec<f64> {
+        let mut f = vec![0.0; u.len()];
+        self.op.apply(u, &mut f);
+        f
     }
-    let first = dot(&r, &r).sqrt();
-    let (mut z, mut d) = (vec![0.0; len], vec![0.0; len]);
-    let (mut b32, mut x32) = (vec![0f32; len], vec![0f32; len]);
-    let mut rz = 0.0;
-    let mut widened = 0;
-    let mut out = Solved { u: vec![], iterations: 0, converged: first <= goal };
-    let mut best = first;
-    while !out.converged && out.iterations < MAX_ITERATIONS {
+
+    /// Displacement under `force` with all fixed nodes at zero.
+    pub fn solve(&mut self, force: &[f64], guess: Option<&[f64]>, tolerance: f64, ctl: &Control) -> Result<Solved> {
         ctl.check()?;
-        // The preconditioner works in f32, so scale the residual to order one.
-        let s = 1.0 / best.max(1e-300);
-        b32.par_iter_mut().with_min_len(4096).zip(&r).for_each(|(a, b)| *a = (b * s) as f32);
-        mg.cycle(0, &b32, &mut x32);
-        z.par_iter_mut().with_min_len(4096).zip(&x32).for_each(|(a, b)| *a = *b as f64 / s);
-        let new = dot(&r, &z);
-        if !(new > 0.0) && widened < 4 {
-            // The smoother is not positive definite: its spectrum bound was too low.
-            widened += 1;
-            mg.levels.iter_mut().for_each(|l| l.top *= 1.3);
-            rz = 0.0;
-            continue;
+        let (op, mg) = (&self.op, &mut self.mg);
+        let len = force.len();
+        let mut r = force.to_vec();
+        for (v, _) in op.fixed.iter().enumerate().filter(|x| *x.1) {
+            r[v * 3..v * 3 + 3].fill(0.0);
         }
-        let beta = if rz == 0.0 { 0.0 } else { new / rz };
-        zip(&mut d, &z, |a, b| *a = b + beta * *a);
-        rz = new;
-        op.apply(&d, &mut q);
-        let alpha = rz / dot(&d, &q);
-        if !alpha.is_finite() {
-            break;
+        let goal = dot(&r, &r).sqrt() * tolerance;
+        let mut q = vec![0.0; len];
+        let mut u = guess.filter(|g| g.len() == len).map_or_else(|| vec![0.0; len], <[f64]>::to_vec);
+        if guess.is_some() {
+            op.apply(&u, &mut q);
+            zip(&mut r, &q, |a, b| *a -= b);
         }
-        zip(&mut u, &d, |a, b| *a += alpha * b);
-        zip(&mut r, &q, |a, b| *a -= alpha * b);
-        out.iterations += 1;
-        best = dot(&r, &r).sqrt();
-        out.converged = best <= goal;
-        ctl.step((first / best.max(1e-300)).ln() / (first / goal).ln());
+        let first = dot(&r, &r).sqrt();
+        let (mut z, mut d) = (vec![0.0; len], vec![0.0; len]);
+        let (mut b32, mut x32) = (vec![0f32; len], vec![0f32; len]);
+        let mut rz = 0.0;
+        let mut widened = 0;
+        let mut out = Solved { u: vec![], iterations: 0, converged: first <= goal };
+        let mut best = first;
+        while !out.converged && out.iterations < MAX_ITERATIONS {
+            ctl.check()?;
+            // The preconditioner works in f32, so scale the residual to order one.
+            let s = 1.0 / best.max(1e-300);
+            b32.par_iter_mut().with_min_len(4096).zip(&r).for_each(|(a, b)| *a = (b * s) as f32);
+            mg.cycle(0, &b32, &mut x32);
+            z.par_iter_mut().with_min_len(4096).zip(&x32).for_each(|(a, b)| *a = *b as f64 / s);
+            let new = dot(&r, &z);
+            if !(new > 0.0) && widened < 4 {
+                // The smoother is not positive definite: its spectrum bound was too low.
+                widened += 1;
+                mg.levels.iter_mut().for_each(|l| l.top *= 1.3);
+                rz = 0.0;
+                continue;
+            }
+            let beta = if rz == 0.0 { 0.0 } else { new / rz };
+            zip(&mut d, &z, |a, b| *a = b + beta * *a);
+            rz = new;
+            op.apply(&d, &mut q);
+            let alpha = rz / dot(&d, &q);
+            if !alpha.is_finite() {
+                break;
+            }
+            zip(&mut u, &d, |a, b| *a += alpha * b);
+            zip(&mut r, &q, |a, b| *a -= alpha * b);
+            out.iterations += 1;
+            best = dot(&r, &r).sqrt();
+            out.converged = best <= goal;
+            ctl.step((first / best.max(1e-300)).ln() / (first / goal).ln());
+        }
+        out.u = u;
+        Ok(out)
     }
-    out.u = u;
-    Ok(out)
 }

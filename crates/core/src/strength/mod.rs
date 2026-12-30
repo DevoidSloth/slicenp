@@ -18,6 +18,7 @@
 //!   stress, print defects, or any bonus for interlocking curved layers.
 
 mod fea;
+pub mod homog;
 mod material;
 mod search;
 mod voxel;
@@ -205,15 +206,12 @@ struct Layout {
 }
 impl Layout {
     fn new(p: &Process, printer: &Printer) -> Layout {
-        let width = |own: f64, auto: f64| {
-            if own > 0.0 { own } else if p.line_width > 0.0 { p.line_width } else { auto * printer.nozzle_diameter }
-        };
-        let (outer, inner) = (width(p.outer_wall_line_width, 1.05), width(p.inner_wall_line_width, 1.125));
+        let w = crate::plan::Widths::new(p, printer.nozzle_diameter);
         let h = p.layer_height;
         let skin = |n: i64, min: f64| if n <= 0 { 0.0 } else { (n as f64 * h).max(min) };
         Layout {
             shell: Shell {
-                wall: if p.wall_loops <= 0 { 0.0 } else { outer + (p.wall_loops - 1) as f64 * spacing(inner, h) },
+                wall: if p.wall_loops <= 0 { 0.0 } else { w.outer + (p.wall_loops - 1) as f64 * spacing(w.inner, h) },
                 top: skin(p.top_shell_layers, p.top_shell_thickness),
                 bottom: skin(p.bottom_shell_layers, p.bottom_shell_thickness),
             },
@@ -506,6 +504,7 @@ pub fn analyze(setup: Setup, case: &LoadCase, ctl: &Control) -> Result<StrengthR
     if !setup.mesh.info().watertight {
         warnings.push("The mesh is not watertight, so the analyzed solid may be incomplete.".into());
     }
+    warnings.extend(material_note(setup.filament));
     ctl.part("Solving", 0.95, 1.0).step(1.0);
     Ok(StrengthReport {
         safety_factor: s.verdict.safety(),
@@ -527,6 +526,18 @@ pub fn analyze(setup: Setup, case: &LoadCase, ctl: &Control) -> Result<StrengthR
             utilization: base64(&s.all.iter().map(|&x| x as f32).collect::<Vec<_>>()),
             displacement: base64(&disp),
         },
+    })
+}
+
+/// Set when strengths are library values rather than ones the user entered.
+/// Data sheets for one product already disagree by up to 40%, and independent
+/// tests across layers come out lower still (docs/research.md, section 2.1).
+fn material_note(f: &Filament) -> Option<String> {
+    let own = [f.mech_e_xy, f.mech_e_z, f.mech_s_xy, f.mech_s_z, f.mech_s_shear];
+    let d = Filament::default();
+    let generic = crate::materials::MATERIALS.iter().any(|m| m.mech == own) || own == [d.mech_e_xy, d.mech_e_z, d.mech_s_xy, d.mech_s_z, d.mech_s_shear];
+    generic.then(|| {
+        format!("Strength values for {} are generic. Brand, drying and print settings change them a lot, so take the safety factor as uncertain by roughly a factor of two. Enter measured values in the filament settings to narrow this.", f.filament_type)
     })
 }
 
