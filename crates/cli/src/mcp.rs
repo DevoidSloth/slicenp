@@ -37,6 +37,7 @@ fn tools() -> Value {
     json!([
         t("load_model", "Load an STL, OBJ or 3MF file from disk onto the build plate.", json!({"type": "object", "properties": {"path": {"type": "string"}, "replace": {"type": "boolean", "description": "Remove loaded objects first"}}, "required": ["path"]})),
         t("inspect_model", "Objects on the plate with size, volume, mesh health and flat faces (area, normal, and a pick for fixtures or loads).", json!({"type": "object", "properties": {}})),
+        t("cut_model", "Split an object at a height, or along any plane, into closed halves. Useful when a part is too big or prints stronger in two pieces.", json!({"type": "object", "properties": {"id": {"type": "integer"}, "z": {"type": "number", "description": "Cut height above the bed, mm"}, "point": vec3(), "normal": vec3(), "keep": {"type": "string", "enum": ["both", "lower", "upper"]}}, "required": ["id"]})),
         t("transform_model", "Rotate, scale or move an object, assign its filament slot, or orient it for printing.", json!({"type": "object", "properties": {"id": {"type": "integer"}, "rotate": vec3(), "scale": vec3(), "translate": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "slot": {"type": "integer"}, "auto_orient": {"type": "boolean"}}, "required": ["id"]})),
         t("list_printers", "Search printer presets.", q.clone()),
         t("list_filaments", "Search filament presets for the current printer.", q.clone()),
@@ -104,6 +105,7 @@ fn tool(s: &Session, name: &str, a: &Value) -> Result<Value, String> {
             }
             Ok(r)
         }
+        "cut_model" => call("model.cut", a.clone()),
         "list_printers" => Ok(filter(&call("catalog.printers", json!({}))?, q, 60)),
         "list_filaments" => Ok(filter(&call("catalog.filaments", json!({"printer": call("project.get", json!({}))?["printer"]}))?, q, 80)),
         "list_settings" => {
