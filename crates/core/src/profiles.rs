@@ -5,6 +5,7 @@
 //! are discovered at runtime. Nothing here depends on one being present, so a
 //! pack can be removed by deleting its file.
 
+use crate::user::{check_name, foreign_kind, Kind, Store, UserPreset};
 use crate::settings::{Filament, Printer, Process, Setting};
 use crate::{materials, native, Error, Result};
 use serde::{Deserialize, Serialize};
@@ -190,6 +191,7 @@ pub struct Preset<T> {
 #[derive(Default)]
 pub struct Catalog {
     packs: Vec<(String, Pack)>,
+    pub user: std::sync::RwLock<Store>,
 }
 
 fn s(m: &Raw, k: &str) -> String {
@@ -236,6 +238,71 @@ impl Catalog {
     pub fn packs(&self) -> Vec<Value> {
         self.packs.iter().map(|(id, p)| json!({"id": id, "name": p.name, "source": p.source, "license": p.license, "vendors": p.vendors.len()})).collect()
     }
+    fn own(&self, id: &str) -> Option<UserPreset> {
+        if !id.starts_with("user/") {
+            return None;
+        }
+        self.user.read().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
+    }
+    /// The built-in or pack preset behind an id.
+    pub fn base(&self, id: &str) -> String {
+        self.own(id).map_or_else(|| id.to_string(), |u| u.base)
+    }
+    fn own_refs(&self, kind: Kind) -> Vec<PresetRef> {
+        let g = self.user.read().unwrap_or_else(|e| e.into_inner());
+        g.list().iter().filter(|u| u.kind == kind).map(|u| PresetRef {
+            id: u.id(),
+            name: u.name.clone(),
+            kind: u.values.get(if kind == Kind::Filament { "filament_type" } else { "layer_height" }).map(|v| text(Some(v))).unwrap_or_default(),
+            source: "Yours".into(),
+            note: format!("Based on {}", u.base.rsplit('/').next().unwrap_or("")),
+            default: false,
+        }).collect()
+    }
+    /// Turns a preset file of Bambu Studio or OrcaSlicer into a user preset.
+    pub fn import(&self, m: &Raw, name: &str) -> Result<UserPreset> {
+        let kind = foreign_kind(m).ok_or_else(|| Error::Config("not a preset".into()))?;
+        let parent = s(m, "inherits");
+        let find = || -> Option<(String, Raw)> {
+            for (pid, p) in &self.packs {
+                for (vn, v) in &p.vendors {
+                    let sec = match kind { Kind::Printer => &v.machine, Kind::Filament => &v.filament, Kind::Process => &v.process };
+                    if sec.contains_key(&parent) {
+                        let lib = p.vendors.get(LIBRARY).map(|l| &l.filament).filter(|_| kind == Kind::Filament);
+                        return Some((format!("{pid}/{vn}/{parent}"), resolve(sec, lib, &parent)?));
+                    }
+                }
+            }
+            None
+        };
+        let parent_own = self.own(&format!("user/{}/{parent}", kind.name()));
+        let (base, mut full) = match (&parent_own, find()) {
+            (_, Some(x)) => x,
+            (Some(u), None) => {
+                let mut r = u.extra.clone();
+                r.extend(u.values.clone());
+                (u.base.clone(), r)
+            }
+            (None, None) => match kind {
+                Kind::Printer => return Err(Error::Config(format!("needs the printer profile '{parent}', which no installed pack has"))),
+                Kind::Filament => (format!("native/filament/{}", materials::by_kind(&s(m, "filament_type")).name), Raw::new()),
+                Kind::Process => ("native/process/Balanced".into(), Raw::new()),
+            },
+        };
+        full.extend(m.clone());
+        ["inherits", "include", "type", "name", "from", "version", "is_custom_defined", "user_id", "setting_id", "base_id", "updated_time"].iter().for_each(|k| {
+            full.remove(*k);
+        });
+        let pr = Printer::default();
+        let (new, old, known) = match kind {
+            Kind::Printer => (import_printer(&full).to_map(), self.printer(&base)?.settings.to_map(), Printer::default().to_map()),
+            Kind::Filament => (import_filament(&full, "").to_map(), self.filament(&base, "")?.settings.to_map(), Filament::default().to_map()),
+            Kind::Process => (import_process(&full, &pr).to_map(), self.process(&base, &pr)?.settings.to_map(), Process::default().to_map()),
+        };
+        let values = new.into_iter().filter(|(k, v)| old.get(k) != Some(v)).collect();
+        let extra = m.iter().filter(|(k, _)| full.contains_key(*k) && !known.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        Ok(UserPreset { kind, name: check_name(name)?, base, values, extra })
+    }
     fn vendor(&self, id: &str) -> Option<(&Pack, &Vendor, String)> {
         let mut it = id.splitn(3, '/');
         let (p, v, n) = (it.next()?, it.next()?, it.next()?);
@@ -275,12 +342,22 @@ impl Catalog {
                 }
             }
         }
+        for u in self.own_refs(Kind::Printer) {
+            let nozzle = self.printer(&u.id).map_or(0.4, |p| p.settings.nozzle_diameter);
+            out.push(PrinterRef { id: u.id, vendor: "Yours".into(), model: u.name.clone(), nozzle, name: u.name, source: u.source });
+        }
         out.sort_by(|a, b| (&a.vendor, &a.model).cmp(&(&b.vendor, &b.model)).then(a.nozzle.total_cmp(&b.nozzle)).then(a.id.cmp(&b.id)));
         out
     }
 
     pub fn printer(&self, id: &str) -> Result<Preset<Printer>> {
         let missing = || Error::Config(format!("Printer preset '{id}' was not found. Its profile pack may have been removed."));
+        if let Some(u) = self.own(id) {
+            let mut p = self.printer(&u.base)?;
+            p.settings.apply(&u.values);
+            p.raw.extend(u.extra.into_iter().chain(u.values));
+            return Ok(p);
+        }
         if let Some(r) = id.strip_prefix("native/") {
             let (v, rest) = r.split_once('/').ok_or_else(missing)?;
             let (m, n) = rest.rsplit_once(' ').ok_or_else(missing)?;
@@ -294,6 +371,8 @@ impl Catalog {
 
     pub fn filaments(&self, printer: &str) -> Vec<PresetRef> {
         let mut out = vec![];
+        let base = self.base(printer);
+        let printer = base.as_str();
         if let Some((p, v, n)) = self.vendor(printer) {
             let pid = printer.split('/').next().unwrap_or("");
             let vn = printer.split('/').nth(1).unwrap_or("");
@@ -342,11 +421,18 @@ impl Catalog {
             note: m.note.into(),
             default: m.name == "PLA" && printer.starts_with("native/"),
         }));
+        out.splice(0..0, self.own_refs(Kind::Filament));
         out
     }
 
     pub fn filament(&self, id: &str, bed_type: &str) -> Result<Preset<Filament>> {
         let missing = || Error::Config(format!("Filament preset '{id}' was not found. Its profile pack may have been removed."));
+        if let Some(u) = self.own(id) {
+            let mut p = self.filament(&u.base, bed_type)?;
+            p.settings.apply(&u.values);
+            p.raw.extend(u.extra.into_iter().chain(u.values));
+            return Ok(p);
+        }
         if let Some(n) = id.strip_prefix("native/filament/") {
             let f = materials::MATERIALS.iter().find(|m| m.name == n).ok_or_else(missing)?.filament();
             return Ok(Preset { raw: f.to_map(), settings: f });
@@ -358,6 +444,8 @@ impl Catalog {
 
     pub fn processes(&self, printer: &str) -> Vec<PresetRef> {
         let mut out = vec![];
+        let base = self.base(printer);
+        let printer = base.as_str();
         let nozzle = match self.vendor(printer) {
             Some((_, v, n)) => lookup(&v.machine, None, &n, "nozzle_diameter").and_then(f64::parse).unwrap_or(0.4),
             None => self.printer(printer).map_or(0.4, |p| p.settings.nozzle_diameter),
@@ -401,11 +489,18 @@ impl Catalog {
                 default: none && q == "Balanced",
             });
         }
+        out.splice(0..0, self.own_refs(Kind::Process));
         out
     }
 
     pub fn process(&self, id: &str, printer: &Printer) -> Result<Preset<Process>> {
         let missing = || Error::Config(format!("Process preset '{id}' was not found. Its profile pack may have been removed."));
+        if let Some(u) = self.own(id) {
+            let mut p = self.process(&u.base, printer)?;
+            p.settings.apply(&u.values);
+            p.raw.extend(u.extra.into_iter().chain(u.values));
+            return Ok(p);
+        }
         let mut p = if let Some(n) = id.strip_prefix("native/process/") {
             native_process(n, printer).ok_or_else(missing)?
         } else {
@@ -659,7 +754,7 @@ mod tests {
         ven.machine.insert("M 0.4".into(), mk(json!({"inherits":"base","instantiation":"true","printer_model":"M","nozzle_diameter":["0.4"],"default_print_profile":"P"})));
         ven.process.insert("P".into(), mk(json!({"instantiation":"true","line_width":"110%","outer_wall_speed":["200","1"],"small_perimeter_speed":"50%","sparse_infill_density":"15%"})));
         ven.filament.insert("F @M".into(), mk(json!({"instantiation":"true","filament_type":["PETG"],"compatible_printers":["M 0.4"],"hot_plate_temp":["80"],"textured_plate_temp":["70"]})));
-        let c = Catalog { packs: vec![("t".into(), Pack { vendors: [("V".to_string(), ven)].into(), ..Default::default() })] };
+        let c = Catalog { packs: vec![("t".into(), Pack { vendors: [("V".to_string(), ven)].into(), ..Default::default() })], ..Default::default() };
         let id = "t/V/M 0.4";
         let p = c.printer(id).unwrap().settings;
         assert_eq!((p.bed_x, p.bed_y, p.np_nozzle_height), (300.0, 280.0, 5.0));

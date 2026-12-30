@@ -45,6 +45,12 @@ Lengths mm, angles degrees, forces N, stresses MPa. Slots are 1-based. Binary ar
 | `catalog.filaments` | `{printer}` | `[{id, name, kind, source, note, default}]` |
 | `catalog.processes` | `{printer}` | same shape; `kind` is the layer height |
 | `catalog.packs` | | `[{id, name, source, license, vendors}]` |
+| `preset.list` | | the user's own presets: `[{id, kind, name, base, values}]`; ids start with `user/` and work wherever a preset id does |
+| `preset.save` | `{kind: printer\|filament\|process, name, slot?, overwrite?}` | stores the current preset plus its overrides and switches the project to it |
+| `preset.delete` | `{id}` | the project keeps the values as overrides |
+| `preset.import` | `{path, overwrite?}` | file or folder of SliceNP, Bambu Studio or OrcaSlicer presets; `{imported, skipped: [{file, reason}]}` |
+| `preset.sources` | | user preset folders of other slicers on this computer: `[{name, path, files}]` |
+| `preset.export` | `{id, path}` | |
 | `settings.defs` | | `{process: [Def], filament: [Def], printer: [Def]}`; `Def = {key, kind: float/int/bool/string/enum, default, level: simple/advanced/expert, category, group, label, unit, min, max, options, tip}` |
 | `project.get` | | `{printer, process, filaments: [id], overrides: {printer: {}, process: {}, filaments: [{}]}, resolved: {printer: {}, process: {}, filaments: [{}]}, changes: [Change], objects: [Object]}` |
 | `project.set` | any subset of `{printer, process, filaments, overrides, changes}` | as `project.get`. Changing `printer` picks its default process/filament unless given |
