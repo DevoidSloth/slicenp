@@ -17,6 +17,12 @@ const FULL_SHAPE: f64 = 0.99;
 /// Improvements below this are within model noise and are not reported as a win.
 const MIN_GAIN: f64 = 0.01;
 
+/// Patterns the optimizer may switch to. Left out: patterns that do not connect in
+/// plane, whose density depends on the part, or whose lines cross at the same spot
+/// in every layer (grid, triangles). The model rates the last group highly, but
+/// published tests rank it lowest, see `docs/infill-study.md`.
+const CHOICES: [&str; 8] = ["cubic", "quartercubic", "gyroid", "tpmsd", "tpmsp", "honeycomb", "3dhoneycomb", "crosshatch"];
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SweepParams {
@@ -389,7 +395,7 @@ pub fn optimize(setup: Setup, p: &OptimizeParams, ctl: &Control) -> Result<Optim
                     let f = Phase::infill(setup.filament, l.pattern, d / l.fill);
                     [f.s_xy * f.e_xy, f.s_z * f.e_z, f.s_shear * f.g_z][k]
                 };
-                let best = INFILL_LAWS.iter().fold(&INFILL_LAWS[0], |b, l| if value(l) > value(b) { l } else { b });
+                let best = CHOICES.map(infill_law).into_iter().reduce(|b, l| if value(l) > value(b) { l } else { b }).unwrap();
                 if !names.contains(&best.pattern) && best.pattern != q.sparse_infill_pattern {
                     names.push(best.pattern);
                 }
@@ -469,7 +475,7 @@ pub fn optimize(setup: Setup, p: &OptimizeParams, ctl: &Control) -> Result<Optim
     } else {
         notes.push(format!("Predicted safety factor rises from {:.2} to {:.2} with {:+.0}% filament.", baseline.safety_factor, best.safety_factor, (best.mass_g / baseline.mass_g - 1.0) * 100.0));
         if best.settings.contains_key("sparse_infill_pattern") {
-            notes.push("The infill pattern was chosen from estimated coefficients; differences between similar patterns are uncertain.".into());
+            notes.push("The infill pattern was chosen from simulated coefficients that assume perfect bonds; differences between similar patterns are uncertain.".into());
         }
     }
     let shape_gain = candidates.iter().filter(|c| c.settings.is_empty()).map(|c| c.safety_factor / baseline.safety_factor - 1.0).fold(0.0, f64::max);

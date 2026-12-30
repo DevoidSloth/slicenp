@@ -6,7 +6,8 @@
 //! ```
 //! The full run takes a while; `--quick` covers a few cases in under a minute.
 //! `--reuse` takes finished cases from an earlier `--csv` file.
-//! `--checks` runs the mesh, block-size and boundary-condition checks instead.
+//! `--checks` runs the mesh, block-size and boundary-condition checks instead,
+//! optionally for one `--pattern NAME`.
 
 use slicenp_core::field::{FieldMode, FieldSpec};
 use slicenp_core::gcode::{self, Cmd};
@@ -103,7 +104,7 @@ fn beads(c: &Case) -> (Block, f64) {
         printer: Preset { settings: printer, raw: Default::default() },
         process: Preset { settings: process, raw: Default::default() },
         filaments: vec![Preset { settings: filament, raw: Default::default() }],
-        objects: vec![Object { name: "block".into(), mesh, slot: 1 }],
+        objects: vec![Object { name: "block".into(), mesh, slot: 1, settings: Default::default(), mods: Default::default() }],
         changes: vec![],
     };
     let stop = AtomicBool::new(false);
@@ -343,7 +344,7 @@ fn main() {
     let value = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).map(String::as_str);
     let threads = value("--threads").map_or(10, |v| v.parse().expect("--threads N"));
     if flag("--checks") {
-        return checks(threads, value("--csv"));
+        return checks(threads, value("--csv"), value("--pattern"));
     }
     let quick = flag("--quick");
     let mut cases = vec![];
@@ -394,6 +395,18 @@ fn main() {
         println!("    // largest fit error: {}", l.map(|x| format!("{:.0}%", x.2 * 100.0)).join(", "));
         laws.insert(p, l);
     }
+    // Geometric means over directions, scaled to exactly 25% deposited density.
+    println!("\n## Overall ranking at 25% deposited density\n\n| Pattern | Shape | Stiffness, mean | Stiffness, weakest | Strength, mean | Strength, weakest |\n|---|---|---|---|---|---|");
+    for shape in ["planar"].iter().chain(&SHAPES) {
+        for r in rows.iter().filter(|r| r.case.shape == *shape && r.case.density == 25.0) {
+            let Some(l) = laws.get(r.case.pattern) else { continue };
+            let v = law_values(r);
+            let at: [f64; 6] = std::array::from_fn(|k| v[k] * (0.25 / r.rho).powf(l[k].1) * 100.0);
+            let mean = |v: &[f64]| (v.iter().map(|x| x.ln()).sum::<f64>() / 3.0).exp();
+            let low = |v: &[f64]| v.iter().cloned().fold(f64::MAX, f64::min);
+            println!("| {} | {shape} | {:.1} | {:.1} | {:.1} | {:.1} |", r.case.pattern, mean(&at[..3]), low(&at[..3]), mean(&at[3..]), low(&at[3..]));
+        }
+    }
     println!("\n## Curved layers relative to planar at equal deposited mass\n\n| Pattern | Shape | Setting % | Deposited % | Ex | Ey | Ez | Gxy | Gyz | Gzx | Sx | Sy | Sz | Sxy | Syz | Szx |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
     for r in rows.iter().filter(|r| r.case.shape != "planar") {
         let Some(q) = rows.iter().find(|q| q.case.shape == "planar" && q.case.pattern == r.case.pattern && q.case.density == r.case.density) else { continue };
@@ -406,9 +419,12 @@ fn main() {
 }
 
 /// Sensitivity to voxel size, block size and boundary conditions.
-fn checks(threads: usize, csv: Option<&str>) {
+fn checks(threads: usize, csv: Option<&str>, only: Option<&str>) {
     let mut v = vec![];
-    for (p, d, s) in [("gyroid", 25.0, "planar"), ("cubic", 25.0, "planar"), ("grid", 25.0, "planar"), ("rectilinear", 25.0, "planar"), ("gyroid", 25.0, "wave 0.6/12"), ("cubic", 25.0, "tilt 20")] {
+    for (p, d, s) in [("gyroid", 25.0, "planar"), ("cubic", 25.0, "planar"), ("grid", 25.0, "planar"), ("rectilinear", 25.0, "planar"), ("gyroid", 25.0, "wave 0.6/12"), ("cubic", 25.0, "tilt 20"), ("3dhoneycomb", 25.0, "planar"), ("3dhoneycomb", 25.0, "wave 0.6/12")] {
+        if only.is_some_and(|o| o != p) {
+            continue;
+        }
         let base = Case { free: true, size: [14.0, 14.0, 10.0], ..case(p, d, s) };
         for fine in [(2.0, 1), (3.0, 1), (4.0, 2)] {
             v.push(Case { fine, free: fine == (2.0, 1), ..base.clone() });

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub type M6 = [[f64; 6]; 6];
 pub type S6 = [f64; 6];
 
-/// `c * density^n`: property of the infill relative to solid printed material.
+/// `c * density^n` over deposited density: property of the infill relative to solid printed material.
 pub type Law = (f64, f64);
 
 /// Homogenised infill coefficients, relative to the solid value of the same quantity.
@@ -35,38 +35,39 @@ macro_rules! laws {
     };
 }
 
-/// Engineering estimates from cellular-solid scaling, not measurements.
+/// Fits to finite-element homogenisation of this slicer's own toolpaths, printed
+/// flat at settings of 10 to 40%. Method, errors and limits: `docs/infill-study.md`;
+/// regenerate with the `infill_study` example. Bonds and crossings are taken as
+/// perfect, so real infill is weaker, by up to about two times against published tests.
 ///
-/// Patterns whose lines repeat in every layer form continuous vertical walls, so
-/// across layers they scale with density. In plane, triangulated walls stretch
-/// (E = density / 3), hexagons bend (E ~ density^3). Patterns that alternate
-/// direction only touch where lines cross, hence density^2 across layers.
-/// Sheet lattices (gyroid and relatives) and plate lattices (cubic) sit between.
-/// Averages over in-plane directions are used where a pattern has a preferred one.
+/// In-layer values are harmonic means over all directions, because the load
+/// direction relative to the lines is unknown here. The last six patterns barely
+/// connect in plane: their strength is held to their stiffness, and lightning is
+/// treated as non-structural.
 pub const INFILL_LAWS: &[InfillLaw] = laws! {
-    //                      E in layer    E across      G across      S in layer    S across      S shear
-    "gyroid"                1.00, (0.35, 1.3),  (0.40, 1.3),  (0.40, 1.3),  (0.35, 1.3),  (0.40, 1.3),  (0.38, 1.3);
-    "tpmsd"                 1.00, (0.38, 1.3),  (0.42, 1.3),  (0.42, 1.3),  (0.37, 1.3),  (0.42, 1.3),  (0.40, 1.3);
-    "tpmsp"                 1.00, (0.28, 1.3),  (0.32, 1.3),  (0.36, 1.3),  (0.28, 1.3),  (0.32, 1.3),  (0.34, 1.3);
-    "cubic"                 1.00, (0.30, 1.05), (0.30, 1.05), (0.40, 1.05), (0.28, 1.1),  (0.28, 1.1),  (0.36, 1.1);
-    "quartercubic"          1.00, (0.28, 1.05), (0.28, 1.05), (0.38, 1.05), (0.26, 1.1),  (0.26, 1.1),  (0.34, 1.1);
-    "adaptivecubic"         1.00, (0.20, 1.05), (0.20, 1.05), (0.26, 1.05), (0.18, 1.1),  (0.18, 1.1),  (0.24, 1.1);
-    "supportcubic"          1.00, (0.10, 1.05), (0.10, 1.05), (0.13, 1.05), (0.09, 1.1),  (0.09, 1.1),  (0.12, 1.1);
-    "triangles"             1.00, (0.33, 1.0),  (0.90, 1.0),  (0.50, 1.0),  (0.30, 1.0),  (0.85, 1.0),  (0.45, 1.0);
-    "tri-hexagon"           1.00, (0.33, 1.0),  (0.90, 1.0),  (0.50, 1.0),  (0.28, 1.0),  (0.85, 1.0),  (0.45, 1.0);
-    "grid"                  1.00, (0.22, 1.0),  (0.90, 1.0),  (0.50, 1.0),  (0.20, 1.0),  (0.85, 1.0),  (0.45, 1.0);
-    "honeycomb"             1.00, (1.00, 3.0),  (0.90, 1.0),  (0.50, 1.0),  (0.50, 2.0),  (0.85, 1.0),  (0.45, 1.0);
-    "3dhoneycomb"           1.00, (0.25, 1.5),  (0.50, 1.3),  (0.40, 1.3),  (0.22, 1.5),  (0.45, 1.3),  (0.35, 1.3);
-    "line"                  1.00, (0.22, 1.0),  (0.80, 2.0),  (0.45, 2.0),  (0.20, 1.0),  (0.70, 2.0),  (0.45, 2.0);
-    "rectilinear"           1.00, (0.22, 1.0),  (0.80, 2.0),  (0.45, 2.0),  (0.20, 1.0),  (0.70, 2.0),  (0.45, 2.0);
-    "zigzag"                1.00, (0.22, 1.0),  (0.80, 2.0),  (0.45, 2.0),  (0.20, 1.0),  (0.70, 2.0),  (0.45, 2.0);
-    "crosshatch"            1.00, (0.20, 1.0),  (0.60, 1.3),  (0.40, 1.3),  (0.18, 1.0),  (0.55, 1.3),  (0.35, 1.3);
-    "alignedrectilinear"    1.00, (0.10, 1.0),  (0.90, 1.0),  (0.40, 1.0),  (0.08, 1.0),  (0.85, 1.0),  (0.35, 1.0);
-    "concentric"            1.00, (0.15, 1.0),  (0.90, 1.0),  (0.40, 1.0),  (0.12, 1.0),  (0.85, 1.0),  (0.35, 1.0);
-    "hilbertcurve"          1.00, (0.10, 1.8),  (0.85, 1.0),  (0.40, 1.0),  (0.10, 1.6),  (0.80, 1.0),  (0.35, 1.0);
-    "archimedeanchords"     1.00, (0.12, 1.4),  (0.90, 1.0),  (0.40, 1.0),  (0.10, 1.4),  (0.85, 1.0),  (0.35, 1.0);
-    "octagramspiral"        1.00, (0.12, 1.4),  (0.90, 1.0),  (0.40, 1.0),  (0.10, 1.4),  (0.85, 1.0),  (0.35, 1.0);
-    "lightning"             1.00, (0.02, 1.0),  (0.05, 1.0),  (0.03, 1.0),  (0.02, 1.0),  (0.05, 1.0),  (0.03, 1.0);
+    //                      fill  E in layer      E across        G across        S in layer      S across        S shear
+    "gyroid"                0.98, (0.687, 1.43), (0.749, 1.29), (0.776, 1.32), (0.410, 1.31), (0.424, 0.97), (0.456, 1.13);
+    "tpmsd"                 0.97, (0.687, 1.35), (0.773, 1.21), (0.797, 1.40), (0.418, 1.21), (0.546, 1.07), (0.535, 1.31);
+    "tpmsp"                 0.98, (0.776, 1.57), (0.851, 1.60), (0.776, 1.18), (0.430, 1.33), (0.324, 1.01), (0.546, 1.17);
+    "cubic"                 1.00, (0.520, 1.12), (0.507, 1.12), (0.635, 1.05), (0.375, 0.98), (0.355, 0.81), (0.482, 1.01);
+    "quartercubic"          1.00, (0.527, 1.11), (0.508, 1.12), (0.636, 0.98), (0.390, 0.91), (0.341, 0.78), (0.466, 0.88);
+    "adaptivecubic"         0.86, (0.498, 1.14), (0.562, 1.19), (0.665, 1.10), (0.365, 1.03), (0.407, 0.91), (0.442, 1.02);
+    "supportcubic"          0.40, (0.636, 1.19), (0.501, 1.23), (0.666, 1.18), (0.444, 1.09), (0.378, 0.97), (0.389, 1.00);
+    "triangles"             1.02, (0.457, 1.09), (0.832, 0.93), (0.585, 1.06), (0.344, 0.97), (0.833, 0.93), (0.383, 0.89);
+    "tri-hexagon"           0.98, (0.473, 1.11), (0.842, 0.95), (0.597, 1.07), (0.362, 1.01), (0.842, 0.95), (0.398, 0.94);
+    "grid"                  1.01, (0.510, 1.72), (0.867, 0.96), (0.617, 1.08), (0.270, 0.89), (0.867, 0.96), (0.365, 0.81);
+    "honeycomb"             1.07, (0.624, 1.76), (0.970, 0.98), (0.671, 1.14), (0.295, 1.22), (0.970, 0.98), (0.421, 1.05);
+    "3dhoneycomb"           1.05, (0.707, 1.42), (1.111, 1.94), (1.165, 1.90), (0.448, 1.30), (0.347, 1.22), (0.506, 1.52);
+    "line"                  1.00, (1.964, 2.39), (1.530, 1.96), (2.058, 3.15), (0.480, 1.28), (0.853, 1.88), (0.580, 1.88);
+    "rectilinear"           1.00, (1.680, 2.16), (1.477, 1.96), (2.038, 3.14), (0.465, 1.27), (0.853, 1.92), (0.825, 2.07);
+    "zigzag"                1.00, (1.680, 2.16), (1.477, 1.96), (2.038, 3.14), (0.465, 1.27), (0.853, 1.92), (0.825, 2.07);
+    "crosshatch"            1.06, (0.556, 1.43), (1.360, 1.67), (0.630, 1.64), (0.318, 1.27), (0.465, 1.26), (0.240, 1.11);
+    "alignedrectilinear"    1.00, (0.069, 1.36), (0.913, 0.96), (0.115, 1.47), (0.069, 1.36), (0.913, 0.96), (0.115, 1.47);
+    "concentric"            1.01, (0.116, 1.44), (0.912, 0.93), (0.364, 0.93), (0.116, 1.44), (0.912, 0.93), (0.384, 0.95);
+    "hilbertcurve"          0.98, (0.092, 1.27), (0.972, 1.00), (0.191, 0.83), (0.092, 1.27), (0.972, 1.00), (0.210, 0.85);
+    "archimedeanchords"     1.00, (0.166, 1.26), (1.000, 1.00), (0.435, 1.00), (0.166, 1.26), (1.000, 1.00), (0.482, 1.04);
+    "octagramspiral"        1.02, (0.202, 1.58), (1.000, 1.00), (0.449, 1.13), (0.202, 1.58), (1.000, 1.00), (0.447, 1.10);
+    "lightning"             1.00, (0.0, 1.0), (0.0, 1.0), (0.0, 1.0), (0.0, 1.0), (0.0, 1.0), (0.0, 1.0);
 };
 
 impl InfillLaw {
@@ -78,10 +79,11 @@ impl InfillLaw {
 pub fn infill_law(pattern: &str) -> &'static InfillLaw {
     INFILL_LAWS.iter().find(|l| l.pattern == pattern).unwrap_or(&INFILL_LAWS[0])
 }
-/// The second term only matters above ~60% density and brings the law to 1 at 100%.
+/// Capped at the density itself, the limit for perfectly aligned material. The
+/// second term only matters above ~60% density and brings the law to 1 at 100%.
 fn law((c, n): Law, d: f64) -> f64 {
     let d = d.clamp(0.0, 1.0);
-    c * d.powf(n) + (1.0 - c) * d.powi(8)
+    (c * d.powf(n) + (1.0 - c) * d.powi(8)).clamp(0.0, d)
 }
 
 /// Transversely isotropic elasticity plus strengths of one phase (shell or infill).

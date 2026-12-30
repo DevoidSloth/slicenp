@@ -75,7 +75,7 @@ fn compression_across_layers_is_not_delamination() {
     // Vertical infill walls crush at their own strength, not at the weaker in-layer one.
     let q = Phase::infill(&f, "triangles", 0.2);
     let (c, _) = q.utilization(&[0.0, 0.0, -1.0, 0.0, 0.0, 0.0], up);
-    assert!((c - 1.0 / (50.0 * 0.85 * 0.2)).abs() < 1e-4);
+    assert!((c - 1.0 / q.y_z).abs() < 1e-9 && q.y_z > 1.5 * q.s_xy);
     assert!((q.utilization(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], up).0 - 1.0 / q.s_xy).abs() < 1e-9);
     let (s, m) = p.utilization(&[0.0, 0.0, 0.0, 0.0, 6.0, 8.0], up);
     assert!((s - 10.0 / 20.0).abs() < 1e-12 && m == Mode::Shear);
@@ -248,7 +248,7 @@ fn infill_table_covers_every_pattern_and_reaches_solid() {
     for p in crate::settings::INFILLS {
         assert_eq!(infill_law(p).pattern, *p);
         let (a, b, full) = (Phase::infill(&f, p, 0.15), Phase::infill(&f, p, 0.3), Phase::infill(&f, p, 1.0));
-        assert!(a.e_xy < b.e_xy && a.s_z < b.s_z && a.e_z <= f.mech_e_z * 0.15);
+        assert!(a.e_xy < b.e_xy && a.s_z < b.s_z && a.e_z <= f.mech_e_z * infill_law(p).deposited(0.15) * 1.0001);
         close(full.s_shear, f.mech_s_shear, 1e-9);
     }
 }
