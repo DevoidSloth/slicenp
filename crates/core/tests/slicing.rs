@@ -289,14 +289,13 @@ fn painted_supports_and_seams_are_followed() {
 /// the usable bed, and the first move must not be sideways.
 #[test]
 fn the_head_never_visits_assumed_positions() {
-    for printer in [P1S, VORON, "native/Creality/Ender-3 0.4"] {
+    for printer in [P1S, VORON, "native/Creality/Ender-3 0.4", "native/FLSun/V400 0.4"] {
         let mut j = job(printer, shapes::cuboid(20., 20., 3.), &[("color_change_mode", json!("manual"))]);
         j.changes = vec![Change { z: 1.5, slot: Some(2), ..Default::default() }];
         let o = run(&j);
         let bed = plan::bed_region(&j.printer.settings);
         let body = o.gcode.split("; MACHINE_START_GCODE_END").nth(1).unwrap().split("; MACHINE_END_GCODE_START").next().unwrap();
         let mut raised = false;
-        let park = [j.printer.settings.bed_origin_x + 5.0, j.printer.settings.bed_origin_y + 5.0];
         for l in body.lines().filter(|l| l.starts_with("G0") || l.starts_with("G1")) {
             let v = |c: char| l.split_whitespace().find_map(|w| w.strip_prefix(c).and_then(|x| x.parse::<f64>().ok()));
             raised |= v('Z').is_some() && v('X').is_none() && v('Y').is_none();
@@ -305,8 +304,83 @@ fn the_head_never_visits_assumed_positions() {
             }
             if let (Some(x), Some(y)) = (v('X'), v('Y')) {
                 let p = slicenp_core::geom::p2(x, y);
-                assert!(slicenp_core::geom::contains(&bed, p) || [x, y] == park, "{printer}: {l}");
+                assert!(slicenp_core::geom::contains(&bed, p), "{printer}: {l}");
             }
         }
+    }
+}
+
+fn two(printer: &str, gap: f64, set: &[(&str, serde_json::Value)]) -> Job {
+    let mut j = job(printer, shapes::cuboid(20., 20., 12.), set);
+    let mut b = shapes::cuboid(20., 20., 8.);
+    let mc = &j.printer.settings;
+    b.place([mc.bed_origin_x + mc.bed_x / 2.0 + 20.0 + gap, mc.bed_origin_y + mc.bed_y / 2.0]);
+    j.objects.push(Object { name: "low part".into(), mesh: b, slot: 1, ..Default::default() });
+    j
+}
+
+#[test]
+fn printing_by_object_finishes_one_before_the_next() {
+    let set = [("print_sequence", json!("by object"))];
+    let o = run(&two(VORON, 70.0, &set));
+    assert!(o.summary.can_export, "{:?}", o.summary.collisions.first());
+    let xs: Vec<bool> = o.cmds.iter().filter_map(|c| if let Cmd::Move(m) = c { (m.e > 0.0 && m.role == Role::OuterWall).then_some(m.to[0] > 160.0) } else { None }).collect();
+    assert!(xs[0] && !xs[xs.len() - 1]);
+    assert_eq!(xs.windows(2).filter(|w| w[0] != w[1]).count(), 1);
+    // The same material as layer by layer.
+    let r = volume(&o) / volume(&run(&two(VORON, 70.0, &[])));
+    assert!((r - 1.0).abs() < 0.01, "{r}");
+    // Too close for the toolhead: refused.
+    assert!(!run(&two(VORON, 4.0, &set)).summary.can_export);
+}
+
+#[test]
+fn objects_are_labelled_for_firmware_that_can_skip_them() {
+    let g = run(&two(VORON, 20.0, &[])).gcode;
+    assert_eq!(g.matches("EXCLUDE_OBJECT_DEFINE").count(), 2);
+    let mut open: Option<&str> = None;
+    for l in g.lines() {
+        if let Some(n) = l.strip_prefix("EXCLUDE_OBJECT_START NAME=") {
+            assert!(open.is_none());
+            open = Some(n);
+        } else if let Some(n) = l.strip_prefix("EXCLUDE_OBJECT_END NAME=") {
+            assert_eq!(open.take(), Some(n));
+        }
+    }
+    assert!(open.is_none() && g.contains("NAME=low_part_2"));
+    assert!(!run(&two(P1S, 20.0, &[])).gcode.contains("M486"));
+}
+
+#[test]
+fn arcs_follow_the_path_and_keep_the_filament() {
+    let mk = |on: bool| run(&job(VORON, shapes::dome(30., 6., 0.5), &[("enable_arc_fitting", json!(on))])).gcode;
+    let (a, b) = (mk(true), mk(false));
+    assert!(a.lines().any(|l| l.starts_with("G2") || l.starts_with("G3")));
+    let sum = |g: &str| {
+        let (mut e, mut p) = (0.0, [0.0f64; 2]);
+        for l in g.split("; MACHINE_START_GCODE_END").nth(1).unwrap().split("; MACHINE_END_GCODE_START").next().unwrap().lines().filter(|l| ["G0", "G1", "G2", "G3"].contains(&l.split(' ').next().unwrap())) {
+            let v = |c: char| l.split_whitespace().find_map(|w| w.strip_prefix(c).and_then(|x| x.parse::<f64>().ok()));
+            let q = [v('X').unwrap_or(p[0]), v('Y').unwrap_or(p[1])];
+            if let (Some(i), Some(j)) = (v('I'), v('J')) {
+                let c = [p[0] + i, p[1] + j];
+                assert!(((q[0] - c[0]).hypot(q[1] - c[1]) - i.hypot(j)).abs() < 0.03, "{l}");
+            }
+            e += v('E').unwrap_or(0.0);
+            p = q;
+        }
+        e
+    };
+    assert!((sum(&a) / sum(&b) - 1.0).abs() < 1e-3);
+    assert!(a.len() < b.len());
+}
+
+#[test]
+fn manual_changes_park_away_from_reserved_corners() {
+    let c = Catalog::default();
+    for id in c.printers().iter().map(|p| p.id.clone()).filter(|p| p.starts_with("native/")) {
+        let mc = c.printer(&id).unwrap().settings;
+        let mid = slicenp_core::geom::p2(mc.bed_origin_x + mc.bed_x / 2.0, mc.bed_origin_y + mc.bed_y / 2.0);
+        let part = slicenp_core::geom::BBox2 { min: mid, max: mid };
+        assert!(slicenp_core::geom::contains(&plan::bed_region(&mc), gcode::park(&mc, &part)), "{id}");
     }
 }
