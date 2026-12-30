@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { ArrowDownToLine, Brush, CopyPlus, Expand, Move, MousePointer2, RotateCw, Scaling, Trash2, TriangleAlert, WandSparkles } from "lucide-react";
+import { ArrowDownToLine, Brush, CopyPlus, Expand, Move, MousePointer2, RotateCw, Scaling, Slice, Trash2, TriangleAlert, WandSparkles } from "lucide-react";
 import type { Model, Transform, Vec3 } from "../api/types";
 import { pickModels } from "../api/files";
 import { trim } from "../format";
-import { cancel, duplicate, endCalibration, loadModels, orient, remove, setTool, setTransform, slotColor, useStore, PURPOSES, type Tool } from "../store";
+import { cancel, cutPart, duplicate, endCalibration, loadModels, orient, remove, setTool, setTransform, slotColor, staysPut, useStore, PURPOSES, type Tool } from "../store";
 import { Viewport } from "../three/Viewport";
 import type { Range } from "../three/Beads";
 import { IconButton, NumberInput, Segmented, Swatch } from "./controls";
@@ -15,6 +15,7 @@ const TOOLS: [Tool, string, string, typeof Move][] = [
   ["rotate", "Rotate", "R", RotateCw],
   ["scale", "Scale", "S", Scaling],
   ["face", "Lay a face on the plate", "F", ArrowDownToLine],
+  ["cut", "Cut in two", "C", Slice],
   ["paint", "Paint colors, supports and seams", "P", Brush],
 ];
 
@@ -38,6 +39,58 @@ function Cube({ face }: { face: "top" | "front" }) {
       <path d="M1.5 6 H11.5 V15.5 H1.5 Z" fill={face === "front" ? "currentColor" : "none"} />
       <path d="M11.5 15.5 L15.5 11.5 V2" />
     </svg>
+  );
+}
+
+function CutPanel({ o }: { o: Model }) {
+  const { cut, mode } = useStore();
+  const set = (p: Partial<typeof cut>) => useStore.setState({ cut: { ...cut, ...p } });
+  const { min, max } = o.info;
+  const h = max[2] - min[2];
+  const mid = [0, 1].map((i) => (min[i] + max[i]) / 2);
+  const toHeight = (z: number) => set({ at: Math.min(1, Math.max(0, z / h)) });
+  const z = +(h * cut.at).toFixed(2);
+  return (
+    <div className="tool-panel">
+      <strong title={o.name}>Cut {o.name}</strong>
+      <label className="cut-height">
+        Height
+        <input type="range" min={0} max={h} step={Math.min(0.1, h / 100)} value={h * cut.at} onChange={(e) => toHeight(+e.target.value)} />
+      </label>
+      <NumberInput label="Cut height (mm)" value={z} unit="mm" min={0} max={+h.toFixed(2)} step={0.2} onCommit={toHeight} />
+      {mode !== "simple" && (
+        <>
+          <div className="cut-angle">
+            <span>Tilt</span>
+            <NumberInput label="Tilt of the cut (degrees)" value={cut.tilt} unit="°" min={0} max={90} step={5} onCommit={(tilt) => set({ tilt })} />
+            {cut.tilt > 0 && (
+              <>
+                <span>Direction</span>
+                <NumberInput label="Tilt direction (degrees)" value={cut.turn} unit="°" min={-360} max={360} step={15} onCommit={(turn) => set({ turn })} />
+                <span>Through X</span>
+                <NumberInput label="Plane passes through X (mm)" value={+(mid[0] + cut.offset[0]).toFixed(2)} unit="mm" step={1} onCommit={(x) => set({ offset: [x - mid[0], cut.offset[1]] })} />
+                <span>Through Y</span>
+                <NumberInput label="Plane passes through Y (mm)" value={+(mid[1] + cut.offset[1]).toFixed(2)} unit="mm" step={1} onCommit={(y) => set({ offset: [cut.offset[0], y - mid[1]] })} />
+              </>
+            )}
+          </div>
+        </>
+      )}
+      <Segmented
+        label="Which half to keep"
+        value={cut.keep}
+        options={[
+          { value: "both", label: "Both" },
+          { value: "lower", label: "Lower" },
+          { value: "upper", label: "Upper" },
+        ]}
+        onChange={(keep) => set({ keep })}
+      />
+      <p className="hint">{cut.keep === "both" ? "Both halves are placed on the plate and all parts are arranged." : `Only the ${cut.keep} half stays.`} This cannot be undone.</p>
+      <button type="button" className="button strong" onClick={() => void cutPart(o.id)}>
+        Cut
+      </button>
+    </div>
   );
 }
 
@@ -98,6 +151,7 @@ function ToolPanel({ o }: { o: Model | undefined }) {
       </div>
     );
   if (!o) return tool === "select" ? null : <div className="tool-panel"><p className="hint">Select a part first.</p></div>;
+  if (tool === "cut") return <CutPanel o={o} />;
   const t = o.transform;
   const set = (p: Partial<Transform>) => void setTransform(o.id, { ...t, ...p });
   const scaleTo = (s: number[], i: number) => set({ scale: uniform ? (t.scale.map((v) => (v * s[i]) / t.scale[i]) as Vec3) : (s as Vec3) });
@@ -135,6 +189,7 @@ function ToolPanel({ o }: { o: Model | undefined }) {
           </label>
         </>
       )}
+      {(tool === "rotate" || tool === "scale") && staysPut(o) && <p className="hint">The modifiers of this part stay where they are when you {tool} it.</p>}
       {tool === "select" && (
         <>
           <span className="quiet">{o.info.size.map((v) => trim(v, 1)).join(" × ")} mm</span>

@@ -4,7 +4,7 @@ import { TransformControls } from "three/examples/jsm/controls/TransformControls
 import { MeshBVH } from "three-mesh-bvh";
 import { f32 } from "../api/b64";
 import type { Model, Transform, Values, Vec3 } from "../api/types";
-import { addPick, editLoads, facetsOf, orient, paint, paintPurpose, PURPOSES, select, setTransform, useStore, type MeshData, type ModelId, type PaintKind } from "../store";
+import { addPick, editLoads, facetsOf, orient, paint, paintPurpose, PURPOSES, select, setTransform, cutPlane, useStore, type MeshData, type ModelId, type PaintKind } from "../store";
 import { Beads, type Range } from "./Beads";
 import { OVER, RAMP } from "./colors";
 import { contours, spaceContours, updateContours, wearContours, type Contours } from "./layerShape";
@@ -49,6 +49,7 @@ export class Viewport {
   private brush = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.25, depthWrite: false }));
   private cut = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false }));
   private ray = new THREE.Raycaster();
+  private pointed: number | null = null;
   private queued = false;
   private stopWatching: () => void;
   private resize: ResizeObserver;
@@ -184,9 +185,29 @@ export class Viewport {
   }
   /** A plane at the height being pointed at on the layer rail. */
   showHeight(z: number | null) {
-    this.cut.visible = z !== null;
-    if (z !== null) this.cut.position.z = z;
+    this.pointed = z;
+    this.placeCut(this.last);
     this.draw();
+  }
+  /** The cut tool's plane, or a level plane over the whole bed for the layer rail. */
+  private placeCut(s: S) {
+    const o = s.tab === "prepare" && s.tool === "cut" && !s.busy ? s.project.objects.find((x) => x.id === s.selected) : undefined;
+    this.cut.visible = !!o || this.pointed !== null;
+    this.cut.material.opacity = o && this.pointed === null ? 0.45 : 0.22;
+    if (this.pointed !== null) {
+      const p = s.project.resolved.printer;
+      this.cut.position.set(Number(p.bed_origin_x) + Number(p.bed_x) / 2, Number(p.bed_origin_y) + Number(p.bed_y) / 2, this.pointed);
+      this.cut.scale.set(Number(p.bed_x), Number(p.bed_y), 1);
+      this.cut.quaternion.identity();
+    } else if (o) {
+      const { point, normal } = cutPlane(o, s.cut, s.mode);
+      const [w, d, h] = o.info.size;
+      const flat = normal[2] === 1;
+      const long = Math.hypot(w, d, h) + 16;
+      this.cut.position.set(...point);
+      this.cut.scale.set(flat ? w + 16 : long, flat ? d + 16 : long, 1);
+      this.cut.quaternion.setFromUnitVectors(Z, new THREE.Vector3(...normal));
+    }
   }
 
   private sync(s: S, prev: S | null) {
@@ -222,6 +243,7 @@ export class Viewport {
     if (changed("report", "deform", "clip", "tab")) this.buildCloud(s);
     if (changed("loads", "fixtures", "tab", "activeLoad", "report")) this.buildArrows(s);
     if (changed("tab", "tool", "picking")) this.hover(null);
+    if (changed("project", "selected", "tab", "tool", "cut", "mode", "busy")) this.placeCut(s);
     // Panels appear with the tab, so the view is framed once the layout has settled.
     if (prev && prev.tab !== s.tab && s.tab !== "prepare")
       requestAnimationFrame(() => {
@@ -278,8 +300,6 @@ export class Viewport {
       this.bed.add(m);
     }
     this.bed.add(label(String(p.printer_model), c("--pei-text"), round ? mid.x : ox + 6, round ? oy + 14 : oy + 5, Math.min(w * 0.5, 90), round));
-    this.cut.scale.set(w, d, 1);
-    this.cut.position.set(mid.x, mid.y, this.cut.position.z);
     if (moved) this.frame();
   }
 

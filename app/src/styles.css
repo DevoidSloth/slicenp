@@ -540,3 +540,6 @@ details summary { cursor: pointer; color: var(--ink-2); }
 .skipped { max-height: 180px; overflow-y: auto; margin-top: 4px; }
 .presets-dialog .skipped li { display: grid; padding: 4px 0; border-top: 1px solid var(--rule); }
 .skipped small { color: var(--ink-2); }
+.cut-height { display: grid; gap: 4px; color: var(--ink-2); }
+.cut-angle { display: grid; grid-template-columns: 1fr 104px; gap: 4px 8px; align-items: center; color: var(--ink-2); }
+.presets-dialog li:not(:has(button)) { display: block; min-height: 0; }
