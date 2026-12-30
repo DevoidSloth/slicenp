@@ -25,6 +25,20 @@ fn take_opened_files(opened: State<Opened>) -> Vec<String> {
     std::mem::take(&mut *opened.0.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+fn user_packs(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path().app_config_dir().map(|d| d.join("packs")).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn packs_dir(app: AppHandle) -> Result<String, String> {
+    Ok(user_packs(&app)?.to_string_lossy().into_owned())
+}
+#[tauri::command]
+fn open_packs_dir(app: AppHandle) -> Result<(), String> {
+    let d = user_packs(&app)?;
+    std::fs::create_dir_all(&d).map_err(|e| format!("Cannot create {}: {e}", d.display()))?;
+    app.opener().open_path(d.to_string_lossy(), None::<&str>).map_err(|e| format!("Cannot open {}: {e}", d.display()))
+}
+
 fn bambu_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let d = app.path().temp_dir().map_err(|e| e.to_string())?.join("SliceNP");
     std::fs::create_dir_all(&d).map_err(|e| format!("Cannot create {}: {e}", d.display()))?;
@@ -87,12 +101,12 @@ pub fn run() {
         .manage(Opened::default())
         .setup(|app| {
             // Packs are only shipped when built with tauri.packs.conf.json. The user's own come from the settings folder.
-            let packs = [app.path().resolve("packs", BaseDirectory::Resource), app.path().app_config_dir().map(|d| d.join("packs"))];
+            let packs = [app.path().resolve("packs", BaseDirectory::Resource), user_packs(app.handle()).map_err(|_| tauri::Error::UnknownPath)];
             app.manage(Arc::new(Session::new(packs.into_iter().flatten().collect())));
             open_files(app.handle(), std::env::args_os().skip(1).map(PathBuf::from));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![rpc, take_opened_files, bambu_temp, bambu_open])
+        .invoke_handler(tauri::generate_handler![rpc, take_opened_files, bambu_temp, bambu_open, packs_dir, open_packs_dir])
         .build(tauri::generate_context!())
         .expect("SliceNP could not start")
         .run(|_app, _event| {

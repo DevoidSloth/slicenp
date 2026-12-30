@@ -1,7 +1,8 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Plus, SlidersHorizontal, X } from "lucide-react";
 import type { Scope, Value } from "../api/types";
-import { addFilament, removeFilament, setFilament, setPrinter, setProcess, setTab, setValues, slice, useLoadsKnown, useStore } from "../store";
+import { packsDir } from "../api/files";
+import { addFilament, native, openPacks, removeFilament, setFilament, setPrinter, setProcess, setTab, setValues, slice, useLoadsKnown, useStore } from "../store";
 import { ColorInput, IconButton, Picker, Switch, Tip, type Choice } from "./controls";
 import { LayerShapePicker, SettingsForm } from "./SettingsForm";
 import { ColorsPanel } from "./ColorsPanel";
@@ -77,8 +78,26 @@ export function Filaments({ onEdit }: { onEdit?: (slot: number) => void }) {
   );
 }
 
+/** Only built-in printers are shipped. Says so, and where a pack goes. */
+function PackNote() {
+  const [dir, setDir] = useState("");
+  useEffect(() => void packsDir().then(setDir), []);
+  return (
+    <>
+      <p>
+        Only built-in printers are installed. An optional profile pack adds more: put the .npack file in <code>{dir}</code> and restart SliceNP.
+      </p>
+      {native && (
+        <button type="button" className="link" onClick={() => void openPacks()}>
+          Open the packs folder
+        </button>
+      )}
+    </>
+  );
+}
+
 function PrinterPicker({ onEdit }: { onEdit?: () => void }) {
-  const { printers, project } = useStore();
+  const { printers, project, packs } = useStore();
   const choices = useMemo<Choice[]>(() => printers.map((p) => ({ id: p.id, group: p.vendor, name: `${p.vendor === "Generic" ? "" : p.vendor + " "}${p.model}`, detail: `${p.nozzle} mm nozzle`, tag: p.source === "Built-in" ? undefined : p.source })), [printers]);
   const now = printers.find((p) => p.id === project.printer);
   return (
@@ -88,7 +107,7 @@ function PrinterPicker({ onEdit }: { onEdit?: () => void }) {
         {now && <span className="quiet">{now.nozzle} mm nozzle</span>}
       </div>
       <div className="slot">
-        <Picker label="Printer" value={project.printer} choices={choices} onPick={setPrinter} placeholder="Choose a printer" />
+        <Picker label="Printer" value={project.printer} choices={choices} onPick={setPrinter} placeholder="Choose a printer" footer={packs.length ? undefined : <PackNote />} />
         {onEdit && (
           <IconButton label="Edit printer" onClick={onEdit}>
             <SlidersHorizontal size={14} />

@@ -57,6 +57,10 @@ export const bambuTemp = (name: string) => invoke<string>("bambu_temp", { name }
 /** Asks the system to open the file in Bambu Connect. */
 export const bambuOpen = (path: string, name: string) => invoke<void>("bambu_open", { path, name });
 
+/** Folder the engine reads the user's profile packs from. */
+export const packsDir = async () => (isTauri() ? invoke<string>("packs_dir") : /mac/i.test(navigator.platform) ? "~/Library/Application Support/com.slicenp.app/packs" : "%APPDATA%\\com.slicenp.app\\packs");
+export const openPacksDir = () => invoke<void>("open_packs_dir");
+
 /** Files dropped on the window or opened through the system. Returns a function that stops listening. */
 export function onFiles(open: (files: Source[], projects: string[]) => void, hover: (over: boolean) => void): () => void {
   if (isTauri()) {

@@ -50,6 +50,7 @@ const THEMES: Record<Theme, [Theme, typeof Moon, string]> = {
 
 function TopBar({ onHelp, onCalibrate }: { onHelp: () => void; onCalibrate: () => void }) {
   const { tab, mode, theme, undo: u, redo: r, busy } = useStore();
+  const testing = useStore((s) => s.project.calibrating);
   const [next, Icon, name] = THEMES[theme];
   return (
     <header className="top">
@@ -61,7 +62,7 @@ function TopBar({ onHelp, onCalibrate }: { onHelp: () => void; onCalibrate: () =
         <IconButton label="Open project" disabled={!!busy} onClick={() => void openSaved()}>
           <FolderOpen size={16} />
         </IconButton>
-        <IconButton label="Save project" keys={CTRL + "S"} disabled={!!busy} onClick={() => void saveAs()}>
+        <IconButton label={testing ? "Go back to your project to save it" : "Save project"} keys={testing ? undefined : CTRL + "S"} disabled={!!busy || testing} onClick={() => void saveAs()}>
           <Save size={16} />
         </IconButton>
         <IconButton label="Undo" keys={CTRL + "Z"} disabled={!u.length || !!busy} onClick={() => void undo()}>
@@ -151,7 +152,7 @@ function useShortcuts(view: React.RefObject<Viewport | null>, help: () => void) 
       };
       if (mod) {
         if (k === "enter") return run(() => s.project.objects.length && slice());
-        if (k === "s") return run(saveAs);
+        if (k === "s") return run(() => !s.project.calibrating && saveAs());
         if (k === "o") return run(openModels);
         if (k === "f") return run(() => document.getElementById("settings-search")?.focus());
         if (typing || s.busy) return;

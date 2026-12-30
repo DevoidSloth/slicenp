@@ -511,8 +511,13 @@ details summary { cursor: pointer; color: var(--ink-2); }
 .coords[data-one] { grid-template-columns: 46px 1fr; }
 .paint-choice { display: inline-flex; align-items: center; gap: 5px; }
 .guide { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); width: min(460px, 60%); display: flex; gap: 8px; align-items: flex-start; background: var(--casting); border-radius: var(--r3); box-shadow: var(--float); padding: 9px 11px; line-height: 1.45; }
-.guide span { flex: 1; white-space: pre-line; }
-.guide button { color: var(--ink-3); }
+.guide > div { flex: 1; }
+.guide strong { font-weight: 640; }
+.guide p { white-space: pre-line; color: var(--ink-2); }
+.guide .button { flex: none; align-self: center; }
+.picker-foot { border-top: 1px solid var(--rule); margin-top: 6px; padding: 8px 8px 2px; color: var(--ink-2); line-height: 1.45; }
+.picker-foot code { font: inherit; color: var(--ink); overflow-wrap: anywhere; user-select: text; }
+.picker-foot button { margin-top: 4px; }
 .form { display: grid; gap: 11px; margin-top: 10px; }
 .form-foot { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .form-foot .button { min-height: 32px; }

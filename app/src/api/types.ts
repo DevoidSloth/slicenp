@@ -116,6 +116,8 @@ export interface Project {
   resolved: Scoped;
   changes: Change[];
   objects: Model[];
+  /** A test print is on the plate and the user's own work is set aside. */
+  calibrating: boolean;
 }
 export type ProjectPatch = Partial<Pick<Project, "printer" | "process" | "filaments" | "overrides" | "changes">>;
 

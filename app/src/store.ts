@@ -4,7 +4,7 @@ import { bytes, f32, u32 } from "./api/b64";
 import { isTauri } from "@tauri-apps/api/core";
 import { Euler, MathUtils, Matrix4, Quaternion, Vector3 } from "three";
 import { rotation } from "./three/rotation";
-import { bambuOpen, bambuTemp, type Source } from "./api/files";
+import { bambuOpen, bambuTemp, openPacksDir, type Source } from "./api/files";
 import type {
   CalibrationKind, Change, Defs, Face, LoadCase, Model, Optimized, PackRef, PresetRef, Preview, PrinterRef, Progress, Project, ProjectPatch,
   RawPreview, Scope, StrengthReport, Summary, Sweep, Transform, Value, Values, Vec3, Level, Pick3, Modifier, PrinterHost, Purpose,
@@ -129,7 +129,7 @@ interface State {
 }
 
 const empty: Project = {
-  printer: "", process: "", filaments: [], changes: [], objects: [],
+  printer: "", process: "", filaments: [], changes: [], objects: [], calibrating: false,
   overrides: { printer: {}, process: {}, filaments: [] },
   resolved: { printer: {}, process: {}, filaments: [] },
 };
@@ -404,7 +404,9 @@ export const loadModels = (files: Source[]) =>
       for (const f of files) await call("model.load", f);
       const p = await call<Project>("project.get");
       const fresh = p.objects.filter((o) => !before.has(o.id));
-      await syncObjects(p.objects);
+      // Loading a model during a calibration print brings the user's own project back.
+      if (get().project.calibrating && !p.calibrating) await replaced();
+      else await syncObjects(p.objects);
       touch();
       if (fresh.length) set({ selected: fresh[0].id });
     } finally {
@@ -662,6 +664,14 @@ export async function calibrate(p: { kind: CalibrationKind; from?: number; to?: 
   return ok;
 }
 
+export const endCalibration = () =>
+  guard(() =>
+    enqueue(async () => {
+      await call("calibration.end");
+      await replaced();
+    }),
+  );
+
 // ---- Strength ----
 
 export function loadCase(): LoadCase {
@@ -737,4 +747,5 @@ export const saveProject = (path: string) =>
     await call("project.save", { path });
     toast(`Saved ${path.split(/[\\/]/).pop()}`);
   });
+export const openPacks = () => guard(openPacksDir);
 export const native = isTauri();
