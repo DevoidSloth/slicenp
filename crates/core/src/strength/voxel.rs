@@ -8,6 +8,8 @@ use rayon::prelude::*;
 pub const NONE: u32 = u32::MAX;
 /// Emptier cells are dropped: they add conditioning trouble, not stiffness.
 const MIN_FILL: f32 = 0.1;
+/// Load patches with fewer voxel faces than this act like point forces.
+const POINT_LOAD: usize = 16;
 const MAX_FINE: f64 = 6e7;
 const MAX_ELEMENTS: f64 = 1.5e6;
 
@@ -234,7 +236,7 @@ pub struct Voxels {
     pub node_coord: Vec<[u32; 3]>,
     pub fixed: Vec<bool>,
     pub force: Vec<f64>,
-    /// Elements touching a fixture or load patch, where stress is singular.
+    /// Elements touching a fixture or a near-point load, where stress is singular.
     pub near_bc: Vec<bool>,
     pub warnings: Vec<String>,
 }
@@ -379,7 +381,7 @@ impl Voxels {
             for f in faces {
                 let w = area(f) / total * 0.25;
                 for v in corners(f.0, f.1) {
-                    touched[v] = true;
+                    touched[v] |= faces.len() < POINT_LOAD;
                     free |= !out.fixed[v];
                     (0..3).for_each(|k| out.force[v * 3 + k] += l.force[k] * w);
                 }

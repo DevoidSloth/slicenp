@@ -87,6 +87,10 @@ pub struct Phase {
     pub s_xy: f64,
     pub s_z: f64,
     pub s_shear: f64,
+    /// Yield across layers and in interlayer shear with the bond intact. Equal to
+    /// `s_xy` and `s_xy / sqrt(3)` for solid material, where yielding has no direction.
+    pub y_z: f64,
+    pub y_shear: f64,
 }
 
 impl Phase {
@@ -101,6 +105,8 @@ impl Phase {
             s_xy: f.mech_s_xy,
             s_z: f.mech_s_z,
             s_shear: f.mech_s_shear,
+            y_z: f.mech_s_xy,
+            y_shear: f.mech_s_xy / 3f64.sqrt(),
         }
     }
     pub fn infill(f: &Filament, pattern: &str, density: f64) -> Phase {
@@ -113,6 +119,8 @@ impl Phase {
             s_xy: s.s_xy * law(l.s_xy, density),
             s_z: s.s_z * law(l.s_z, density),
             s_shear: s.s_shear * law(l.s_shear, density),
+            y_z: s.y_z * law(l.s_z, density),
+            y_shear: s.y_shear * law(l.s_shear, density),
         }
     }
 
@@ -152,11 +160,13 @@ impl Phase {
     /// * delamination: `(sn+ / Z)^2 + (t / S)^2` on the layer plane. Compression
     ///   across layers closes the bond and contributes nothing.
     /// * yielding of the road material: von Mises stress over the in-layer strength.
+    ///   Infill is stronger along its walls than across them, so its stresses are
+    ///   first scaled per direction (Hill's criterion).
     pub fn utilization(&self, s: &S6, n: V3) -> (f64, Mode) {
         let (sn, tau) = traction(s, n);
         let (a, b) = (sn.max(0.0) / self.s_z, tau / self.s_shear);
         let bond = a.hypot(b);
-        let bulk = von_mises(s) / self.s_xy;
+        let bulk = self.yielding(s, sn, tau);
         if bulk >= bond {
             (bulk, Mode::InPlane)
         } else if a >= b {
@@ -164,6 +174,14 @@ impl Phase {
         } else {
             (bond, Mode::Shear)
         }
+    }
+    fn yielding(&self, s: &S6, sn: f64, tau: f64) -> f64 {
+        let (kz, ks) = (self.s_xy / self.y_z, self.s_xy / self.y_shear / 3f64.sqrt());
+        // With p = in-layer stress sum, von Mises^2 = [in-layer part] - sn p + sn^2 + 3 tau^2.
+        let p = s[0] + s[1] + s[2] - sn;
+        let flat = von_mises(s).powi(2) + sn * p - sn * sn - 3.0 * tau * tau;
+        let q = sn * kz;
+        (flat - q * p + q * q + 3.0 * (tau * ks).powi(2)).max(0.0).sqrt() / self.s_xy
     }
 }
 

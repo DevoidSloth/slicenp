@@ -72,6 +72,11 @@ fn compression_across_layers_is_not_delamination() {
     assert!((t - 10.0 / 25.0).abs() < 1e-12 && m == Mode::Tension);
     let (c, m) = p.utilization(&[0.0, 0.0, -10.0, 0.0, 0.0, 0.0], up);
     assert!((c - 10.0 / 50.0).abs() < 1e-12 && m == Mode::InPlane);
+    // Vertical infill walls crush at their own strength, not at the weaker in-layer one.
+    let q = Phase::infill(&f, "triangles", 0.2);
+    let (c, _) = q.utilization(&[0.0, 0.0, -1.0, 0.0, 0.0, 0.0], up);
+    assert!((c - 1.0 / (50.0 * 0.85 * 0.2)).abs() < 1e-4);
+    assert!((q.utilization(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], up).0 - 1.0 / q.s_xy).abs() < 1e-9);
     let (s, m) = p.utilization(&[0.0, 0.0, 0.0, 0.0, 6.0, 8.0], up);
     assert!((s - 10.0 / 20.0).abs() < 1e-12 && m == Mode::Shear);
     assert_eq!(traction(&[0.0, 0.0, 0.0, 0.0, 6.0, 8.0], up), (0.0, 10.0));
@@ -313,7 +318,7 @@ fn timing() {
         let s = Setup { mesh, process: &p, filament: &f, printer: &r };
         clock(&format!("{name} analyze"), &mut || {
             let a = quiet(|c| analyze(s, case, c)).unwrap();
-            format!("SF {:.3} {:?} {} elements {} iterations, {} | {:?}", a.safety_factor, a.failure_mode, a.elements, a.iterations, a.hint, a.warnings)
+            format!("SF {:.3} {:?} {:?} {} elements {} iterations, {} | {:?}", a.safety_factor, a.failure_mode, a.failure_region, a.elements, a.iterations, a.hint, a.warnings)
         });
         clock(&format!("{name} sweep"), &mut || {
             let w = quiet(|c| sweep(s, &SweepParams { case: case.clone(), ..Default::default() }, c)).unwrap();

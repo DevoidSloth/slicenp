@@ -6,11 +6,13 @@
 //! * Material is linear elastic and transversely isotropic about the local
 //!   layer normal `Field::normal`. Shell and infill share the strain of a voxel
 //!   and are checked against failure separately.
-//! * The safety factor is the load multiplier at which the worst
-//!   `CRITICAL_SHARE` of the evaluated volume (at least `CRITICAL_VOXELS`
-//!   voxels) reaches its limit. A plain maximum would grow without bound at
-//!   sharp inner corners as voxels shrink.
-//! * Voxels touching a fixture or load patch are not evaluated: idealised
+//! * The safety factor is the load multiplier at which `SHELL_SHARE` of the
+//!   shell volume or `INFILL_SHARE` of the infill volume (at least
+//!   `CRITICAL_VOXELS` voxels) reaches its limit. A plain maximum would grow
+//!   without bound at sharp inner corners as voxels shrink. The infill share is
+//!   larger because a few yielding infill lines hand their load to the walls,
+//!   while a cracked shell does not recover.
+//! * Voxels touching a fixture or a near-point load are not evaluated: idealised
 //!   supports create stress peaks there that a real joint does not have.
 //! * Not modelled: plasticity, creep, fatigue, impact, buckling, residual
 //!   stress, print defects, or any bonus for interlocking curved layers.
@@ -38,8 +40,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use voxel::{Shell, Voxels};
 
-/// Share of the evaluated volume that must reach its limit to count as failure.
-pub const CRITICAL_SHARE: f64 = 5e-4;
+/// Share of the shell and infill volume that must reach its limit to count as failure.
+pub const SHELL_SHARE: f64 = 2e-3;
+pub const INFILL_SHARE: f64 = 0.03;
 pub const CRITICAL_VOXELS: f64 = 3.0;
 /// Reported when the loads cause no meaningful stress.
 pub const MAX_SAFETY: f64 = 1000.0;
@@ -154,11 +157,20 @@ impl<'a> Control<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Region {
+    Shell,
+    Infill,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Cloud {
     pub count: usize,
     /// Base64 little-endian f32, as in the rest of the session API.
     pub positions: String,
+    /// Local share of the failure load, worse of shell and infill. Single voxels can
+    /// exceed the inverse of the safety factor, which needs a critical volume.
     pub utilization: String,
     pub displacement: String,
 }
@@ -167,6 +179,8 @@ pub struct Cloud {
 pub struct StrengthReport {
     pub safety_factor: f64,
     pub failure_mode: Mode,
+    pub failure_region: Region,
+    /// Most loaded voxel of the failing region.
     pub critical_point: V3,
     /// Largest nodal displacement, mm.
     pub max_displacement: f64,
@@ -220,17 +234,19 @@ type Stress = [[f32; 6]; 4];
 /// Stress field of one solved configuration, ready to be judged under any layer orientation.
 struct Stresses {
     pos: Vec<V3>,
-    weight: Vec<f64>,
+    /// Volume of shell and infill in units of a full voxel.
+    weight: Vec<[f64; 2]>,
     /// Shell and infill stress; `None` where a phase is absent.
     phase: Vec<[Option<Stress>; 2]>,
     law: [Phase; 2],
-    /// Volume that must fail.
-    critical: f64,
+    /// Volume of each phase that must fail.
+    critical: [f64; 2],
 }
 
 struct Verdict {
     utilization: f64,
     mode: Mode,
+    region: Region,
     at: V3,
 }
 impl Verdict {
@@ -268,48 +284,60 @@ fn quantile(v: &mut [(f64, f64)], critical: f64) -> f64 {
 }
 
 impl Stresses {
-    fn element(&self, e: usize, n: V3) -> (f64, Mode) {
-        let mut best = (0.0, Mode::InPlane);
-        for (s, law) in self.phase[e].iter().zip(&self.law) {
-            if let Some(s) = s {
-                let r = worst(s, |s| law.utilization(s, n));
-                if r.0 > best.0 {
-                    best = r;
-                }
-            }
-        }
-        best
+    fn check(&self, e: usize, k: usize, n: V3) -> Option<(f64, Mode)> {
+        self.phase[e][k].as_ref().map(|s| worst(s, |s| self.law[k].utilization(s, n)))
+    }
+    /// Worst utilization of either phase.
+    fn element(&self, e: usize, n: V3) -> f64 {
+        (0..2).filter_map(|k| self.check(e, k, n)).fold(0.0, |a, r| a.max(r.0))
+    }
+    /// Utilization of one phase that its critical volume exceeds.
+    fn phase_quantile(&self, k: usize, f: impl Fn(usize) -> Option<f64>) -> f64 {
+        let mut v: Vec<(f64, f64)> = (0..self.pos.len()).filter_map(|e| f(e).map(|u| (u, self.weight[e][k]))).collect();
+        quantile(&mut v, self.critical[k])
     }
     fn judge(&self, normal: impl Fn(V3) -> V3 + Sync) -> Verdict {
-        let all: Vec<(f64, Mode)> = (0..self.pos.len()).into_par_iter().with_min_len(2048).map(|e| self.element(e, normal(self.pos[e]))).collect();
-        let mut v: Vec<(f64, f64)> = all.iter().zip(&self.weight).map(|(a, w)| (a.0, *w)).collect();
-        let utilization = quantile(&mut v, self.critical);
-        let top = (0..all.len()).max_by(|&a, &b| all[a].0.total_cmp(&all[b].0));
-        Verdict { utilization, mode: top.map_or(Mode::InPlane, |e| all[e].1), at: top.map_or([0.0; 3], |e| self.pos[e]) }
-    }
-    /// Drops voxels that cannot matter for any orientation: yielding does not
-    /// depend on layers, so its percentile bounds the result from below.
-    fn prune(&self) -> Stresses {
-        let bound: Vec<(f64, f64)> = (0..self.pos.len())
+        let all: Vec<[Option<(f64, Mode)>; 2]> = (0..self.pos.len())
             .into_par_iter()
+            .with_min_len(2048)
             .map(|e| {
-                let (mut lo, mut hi) = (0.0f64, 0.0f64);
-                for (s, l) in self.phase[e].iter().zip(&self.law) {
-                    if let Some(s) = s {
-                        lo = lo.max(worst(s, |s| (von_mises(s) / l.s_xy, Mode::InPlane)).0);
-                        // The Frobenius norm bounds the traction on any plane, and von Mises to sqrt(3/2).
-                        hi = hi.max(worst(s, |s| {
-                            let f = (0..6).map(|i| s[i] * s[i] * if i < 3 { 1.0 } else { 2.0 }).sum::<f64>().sqrt();
-                            (f / l.s_z.min(l.s_shear).min(l.s_xy / 1.5f64.sqrt()), Mode::InPlane)
-                        }).0);
-                    }
-                }
-                (lo, hi)
+                let n = normal(self.pos[e]);
+                [self.check(e, 0, n), self.check(e, 1, n)]
             })
             .collect();
-        let mut v: Vec<(f64, f64)> = bound.iter().zip(&self.weight).map(|(b, w)| (b.0, *w)).collect();
-        let floor = quantile(&mut v, self.critical) * 0.999;
-        let keep: Vec<usize> = (0..self.pos.len()).filter(|&e| bound[e].1 >= floor).collect();
+        let q: [f64; 2] = std::array::from_fn(|k| self.phase_quantile(k, |e| all[e][k].map(|r| r.0)));
+        let k = (q[1] > q[0]) as usize;
+        // Mode by volume among everything at or beyond the limit; place by the peak.
+        let mut votes = [(Mode::InPlane, 0.0), (Mode::Tension, 0.0), (Mode::Shear, 0.0)];
+        let mut peak = (0.0, [0.0; 3]);
+        for (e, r) in all.iter().enumerate() {
+            let Some((u, m)) = r[k] else { continue };
+            if u >= q[k] {
+                votes.iter_mut().filter(|v| v.0 == m).for_each(|v| v.1 += self.weight[e][k]);
+            }
+            if u > peak.0 {
+                peak = (u, self.pos[e]);
+            }
+        }
+        let mode = votes.iter().fold(votes[0], |b, v| if v.1 > b.1 { *v } else { b }).0;
+        Verdict { utilization: q[k], mode, region: if k == 0 { Region::Shell } else { Region::Infill }, at: peak.1 }
+    }
+    /// Drops voxels that cannot matter for any orientation: shell yielding does
+    /// not depend on layers, so its quantile bounds the result from below.
+    fn prune(&self) -> Stresses {
+        let l = &self.law[0];
+        let yielding: Vec<Option<f64>> = self.phase.par_iter().map(|p| p[0].as_ref().map(|s| worst(s, |s| (von_mises(s) / l.s_xy, Mode::InPlane)).0)).collect();
+        let floor = self.phase_quantile(0, |e| yielding[e]) * 0.999;
+        let reach = |e: usize| -> f64 {
+            let bound = |(s, l): (&Option<Stress>, &Phase)| -> f64 {
+                // The Frobenius norm bounds the traction on any plane, and von Mises to sqrt(3/2).
+                // Twice that covers the directional scaling of infill.
+                let weakest = l.s_z.min(l.s_shear).min(l.s_xy / 2.5).min(l.y_z / 2.5).min(l.y_shear / 1.5);
+                s.as_ref().map_or(0.0, |s| worst(s, |s| ((0..6).map(|i| s[i] * s[i] * if i < 3 { 1.0 } else { 2.0 }).sum::<f64>().sqrt() / weakest, Mode::InPlane)).0)
+            };
+            self.phase[e].iter().zip(&self.law).map(bound).fold(0.0, f64::max)
+        };
+        let keep: Vec<usize> = (0..self.pos.len()).into_par_iter().filter(|&e| reach(e) >= floor).collect();
         Stresses {
             pos: keep.iter().map(|&e| self.pos[e]).collect(),
             weight: keep.iter().map(|&e| self.weight[e]).collect(),
@@ -364,7 +392,8 @@ impl<'a> Model<'a> {
             g_z: law[1].g_z.max(VOID * law[0].g_z),
             ..law[1]
         };
-        let share = |e: usize| phases[v.cell[e] as usize][1] as f64;
+        // Fully dense infill is the same solid as the shell.
+        let share = |e: usize| if layout.density >= 0.99 { 1.0 } else { phases[v.cell[e] as usize][1] as f64 };
         let normals: Vec<V3> = (0..v.cell.len()).into_par_iter().map(|e| field.normal(v.center(e))).collect();
 
         // Elements with nearly equal normal and shell share reuse one matrix.
@@ -420,32 +449,26 @@ impl<'a> Model<'a> {
             .collect();
         let full = Stresses {
             pos: (0..v.cell.len()).map(|e| v.center(e)).collect(),
-            weight: v.fill.iter().map(|&f| f as f64).collect(),
+            weight: (0..v.cell.len()).map(|e| [share(e), 1.0 - share(e)].map(|s| s * v.fill[e] as f64)).collect(),
             phase,
             law,
-            critical: 0.0,
+            critical: [0.0; 2],
         };
-        let all: Vec<f64> = (0..v.cell.len()).into_par_iter().map(|e| full.element(e, normals[e]).0).collect();
+        let all: Vec<f64> = (0..v.cell.len()).into_par_iter().map(|e| full.element(e, normals[e])).collect();
         // Mostly empty voxels repeat what their neighbours show, with more noise.
         let mut keep: Vec<usize> = (0..all.len()).filter(|&e| v.fill[e] >= 0.5 && !v.near_bc[e]).collect();
         if keep.is_empty() {
             keep = (0..all.len()).collect();
         }
-        let weight: Vec<f64> = keep.iter().map(|&e| full.weight[e]).collect();
+        let weight: Vec<[f64; 2]> = keep.iter().map(|&e| full.weight[e]).collect();
         let stresses = Stresses {
-            critical: (weight.iter().sum::<f64>() * CRITICAL_SHARE).max(CRITICAL_VOXELS),
+            critical: std::array::from_fn(|k| (weight.iter().map(|w| w[k]).sum::<f64>() * [SHELL_SHARE, INFILL_SHARE][k]).max(CRITICAL_VOXELS)),
             pos: keep.iter().map(|&e| full.pos[e]).collect(),
             phase: keep.iter().map(|&e| full.phase[e]).collect(),
             weight,
             law,
         };
-        let mut vm: Vec<(f64, f64)> = stresses
-            .phase
-            .iter()
-            .zip(&stresses.weight)
-            .map(|(p, w)| (p[0].as_ref().map_or(0.0, |s| worst(s, |s| (von_mises(s), Mode::InPlane)).0), *w))
-            .collect();
-        let von_mises = quantile(&mut vm, stresses.critical);
+        let von_mises = stresses.phase_quantile(0, |e| stresses.phase[e][0].as_ref().map(|s| worst(s, |s| (von_mises(s), Mode::InPlane)).0));
         let verdict = stresses.judge(|p| field.normal(p));
         Ok(Solution { u, iterations, converged, stresses, all, von_mises, verdict, mass_g })
     }
@@ -487,6 +510,7 @@ pub fn analyze(setup: Setup, case: &LoadCase, ctl: &Control) -> Result<StrengthR
     Ok(StrengthReport {
         safety_factor: s.verdict.safety(),
         failure_mode: s.verdict.mode,
+        failure_region: s.verdict.region,
         critical_point: s.verdict.at,
         max_displacement: s.u.chunks(3).map(|u| crate::mesh::dot([u[0], u[1], u[2]], [u[0], u[1], u[2]]).sqrt()).fold(0.0, f64::max),
         max_von_mises: s.von_mises,
@@ -515,16 +539,19 @@ fn hint(v: &Verdict, field: &Field) -> String {
         Mode::InPlane if field.spec.mode == FieldMode::Planar => "Layer direction is not the limit here. Add walls or infill, thicken the part there, or use a stronger filament.",
         Mode::InPlane => "The layers already carry load along their strong direction. Add walls or infill, or thicken the part there.",
     };
+    let fix = if v.region == Region::Infill { "The infill gives way first. Raise infill density or pick a stiffer pattern; more walls also relieve it." } else { fix };
     let state = match v.safety() {
         s if s < 1.0 => "Predicted to fail at this load",
         s if s < 2.0 => "Little margin",
         _ => "Weakest spot",
     };
-    format!("{state}: {} {place}. {fix}", match v.mode {
+    let what = match v.mode {
         Mode::Tension => "layers pull apart",
         Mode::Shear => "layers slide",
         Mode::InPlane => "material yields",
-    })
+    };
+    let part = if v.region == Region::Infill { "inside the infill, " } else { "" };
+    format!("{state}: {part}{what} {place}. {fix}")
 }
 
 fn base64(v: &[f32]) -> String {
