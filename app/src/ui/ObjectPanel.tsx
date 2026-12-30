@@ -44,7 +44,7 @@ function LocalSettings({ values, onChange, object, idle }: { values: Values; onC
           </div>
         ))}
       {!Object.keys(values).length && <p className="hint">{idle}</p>}
-      <Picker label="Add a setting" value="" placeholder="Add a setting" choices={rest.map((d) => ({ id: d.key, name: d.label, group: d.category }))} onPick={(k) => onChange({ ...values, [k]: project.resolved.process[k] })} />
+      <Picker label="Add a setting" value="" placeholder="Add a setting" choices={rest.map((d) => ({ id: d.key, name: d.label, group: d.category, words: d.key.replaceAll("_", " ") }))} onPick={(k) => onChange({ ...values, [k]: project.resolved.process[k] })} />
     </div>
   );
 }

@@ -214,7 +214,7 @@ export function ResultPanel({ range, onLook, thumbnail }: { range: Range | null;
           </button>
         )}
         {blocked && <p className="hint">{blocked}</p>}
-        {sending && <SendDialog onClose={() => setSending(false)} thumbnail={thumbnail} />}
+        {sending && <SendDialog onClose={() => setSending(false)} />}
       </div>
     </aside>
   );

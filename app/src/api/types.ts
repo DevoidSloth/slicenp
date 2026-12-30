@@ -98,6 +98,10 @@ export interface Change {
   slot?: number;
   pause?: boolean;
   message?: string;
+  /** Extra G-code sent at this height. */
+  gcode?: string;
+  /** Retraction length from this height on, used by the retraction test. */
+  retraction?: number;
 }
 export interface Scoped {
   printer: Values;
