@@ -19,8 +19,8 @@ pub mod slice;
 pub mod startvars;
 pub mod strength;
 pub mod support;
-pub mod threemf;
 pub mod template;
+pub mod threemf;
 pub mod walls;
 
 #[derive(Debug, thiserror::Error)]
