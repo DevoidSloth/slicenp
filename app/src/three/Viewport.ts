@@ -4,7 +4,7 @@ import { TransformControls } from "three/examples/jsm/controls/TransformControls
 import { MeshBVH } from "three-mesh-bvh";
 import { f32 } from "../api/b64";
 import type { Model, Transform, Values, Vec3 } from "../api/types";
-import { addPick, editLoads, orient, paint, select, setTransform, useStore, type MeshData, type ModelId } from "../store";
+import { addPick, editLoads, facetsOf, orient, paint, paintPurpose, PURPOSES, select, setTransform, useStore, type MeshData, type ModelId, type PaintKind } from "../store";
 import { Beads, type Range } from "./Beads";
 import { OVER, RAMP } from "./colors";
 import { contours, spaceContours, updateContours, wearContours, type Contours } from "./layerShape";
@@ -41,6 +41,8 @@ export class Viewport {
   private beads: Beads | null = null;
   private nozzle: THREE.Mesh;
   private marks = new THREE.Group();
+  /** Regions of the selected object that have their own settings. */
+  private mods = new THREE.Group();
   private arrows = new THREE.Group();
   private cloud: THREE.InstancedMesh | null = null;
   private highlight = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.55, depthTest: true, polygonOffset: true, polygonOffsetFactor: -2 }));
@@ -62,7 +64,7 @@ export class Viewport {
   onRange: (r: Range | null) => void = () => {};
 
   constructor(private host: HTMLElement) {
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
     host.appendChild(this.renderer.domElement);
     this.camera.up.copy(Z);
@@ -91,7 +93,7 @@ export class Viewport {
     this.nozzle = new THREE.Mesh(new THREE.ConeGeometry(2.4, 6, 32).rotateX(-Math.PI / 2).translate(0, 0, 3), new THREE.MeshStandardMaterial({ color: 0xd9a83c, metalness: 0, roughness: 0.45 }));
     this.nozzle.visible = this.highlight.visible = this.brush.visible = this.cut.visible = false;
     this.brackets.frustumCulled = false;
-    this.scene.add(this.bed, this.partGroup, this.brackets, this.pivot, this.gizmo.getHelper(), this.nozzle, this.marks, this.arrows, this.highlight, this.brush, this.cut);
+    this.scene.add(this.bed, this.partGroup, this.brackets, this.pivot, this.gizmo.getHelper(), this.nozzle, this.marks, this.mods, this.arrows, this.highlight, this.brush, this.cut);
 
     const el = this.renderer.domElement;
     el.addEventListener("pointerdown", this.onDown, { capture: true });
@@ -192,7 +194,7 @@ export class Viewport {
     const changed = (...k: (keyof S)[]) => !prev || k.some((x) => s[x] !== prev[x]);
     if (changed("theme") && prev) requestAnimationFrame(() => this.theme());
     if (changed("project")) this.buildBed(s.project.resolved.printer);
-    if (changed("project", "meshes", "selected", "tab", "tool", "target", "report", "picking")) this.syncParts(s);
+    if (changed("project", "meshes", "selected", "tab", "tool", "target", "report", "picking", "paintKind")) this.syncParts(s);
     if (changed("preview")) {
       if (this.beads) {
         this.scene.remove(this.beads.mesh);
@@ -215,6 +217,7 @@ export class Viewport {
     if (this.beads) this.beads.mesh.visible = showBeads && this.beads.mesh.geometry.instanceCount > 0;
     const partial = Number.isFinite(s.move) || (!!s.preview && s.layers[1] < s.preview.layerZ.length - 1);
     this.nozzle.visible = showBeads && partial && !!this.beads!.tip(this.nozzle.position);
+    if (changed("project", "selected", "tab", "activeModifier")) this.buildMods(s);
     if (changed("summary", "tab")) this.buildMarks(s);
     if (changed("report", "deform", "clip", "tab")) this.buildCloud(s);
     if (changed("loads", "fixtures", "tab", "activeLoad", "report")) this.buildArrows(s);
@@ -348,14 +351,22 @@ export class Viewport {
   private paintPart(p: Part, o: Model, data: MeshData, s: S) {
     p.data = data;
     const colors = s.project.resolved.filaments.map((f) => String(f.filament_colour ?? "#888888"));
-    const key = JSON.stringify([colors, o.slot, data.paintRev, data.geometryRev]);
+    const kind = this.painting(s);
+    const facets = kind === "color" ? null : [facetsOf(o, `${kind}_enforcer`), facetsOf(o, `${kind}_blocker`)];
+    const key = JSON.stringify([colors, o.slot, data.paintRev, data.geometryRev, kind, facets]);
     if (key === p.colorKey) return;
     p.colorKey = key;
-    this.recolor(p, o.slot, data.paint);
+    if (!facets) return this.recolor(p, o.slot, data.paint);
+    const by = new Uint8Array(data.paint.length);
+    facets.forEach((list, i) => list.forEach((t) => (by[t] = i + 1)));
+    this.recolor(p, o.slot, by);
   }
+  /** What the paint tool is showing on the parts. */
+  private painting = (s: S): PaintKind => (s.tab === "prepare" && s.tool === "paint" ? s.paintKind : "color");
   private recolor(p: Part, slot: number, by: Uint8Array, only?: Iterable<number>, as?: number) {
     const filaments = this.last.project.resolved.filaments;
-    const table = [slot, ...filaments.map((_, i) => i + 1)].map((n) => new THREE.Color(String(filaments[n - 1]?.filament_colour ?? "#888888")));
+    const names = this.painting(this.last) === "color" ? [slot, ...filaments.map((_, i) => i + 1)].map((n) => String(filaments[n - 1]?.filament_colour ?? "#888888")) : ["#aab2b6", PURPOSES.support_enforcer.color, PURPOSES.support_blocker.color];
+    const table = names.map((n) => new THREE.Color(n));
     const rgb = table.map((c) => [c.r * 255, c.g * 255, c.b * 255]);
     const attr = p.mesh.geometry.attributes.color as THREE.BufferAttribute;
     const a = attr.array as Uint8Array;
@@ -435,6 +446,7 @@ export class Viewport {
       const [o, p] = sel;
       this.delta().multiply(this.base(o, p)).decompose(p.mesh.position, p.mesh.quaternion, p.mesh.scale);
       p.mesh.updateMatrixWorld();
+      if (this.gizmo.mode === "translate") this.mods.position.set(p.mesh.position.x + p.data.at[0], p.mesh.position.y + p.data.at[1], 0);
       this.brackets.geometry.dispose();
       this.brackets.geometry = corners(new THREE.Box3().setFromObject(p.mesh, this.gizmo.mode === "rotate" && p.data.positions.length < 9e5));
     }
@@ -527,6 +539,7 @@ export class Viewport {
       if (p && at) {
         p.mesh.position.set(this.down.at[0] + at.x - this.down.from.x, this.down.at[1] + at.y - this.down.from.y, 0);
         p.mesh.updateMatrixWorld();
+        this.mods.position.set(p.mesh.position.x + p.data.at[0], p.mesh.position.y + p.data.at[1], 0);
         this.brackets.geometry.dispose();
         this.brackets.geometry = corners(this.boxOf(p));
         this.draw();
@@ -551,7 +564,9 @@ export class Viewport {
       const { id, hit, slot } = this.stroke;
       this.stroke = null;
       this.orbit.enabled = true;
-      void paint(id, [...hit], slot);
+      const kind = this.last.paintKind;
+      if (kind === "color") void paint(id, [...hit], slot);
+      else paintPurpose(id, [...hit], kind, slot);
       return;
     }
     const d = this.down;
@@ -611,7 +626,9 @@ export class Viewport {
     if (at) {
       this.brush.position.copy(at);
       this.brush.scale.setScalar(this.last.brush);
-      this.brush.material.color.set(String(this.last.project.resolved.filaments[this.last.paintSlot - 1]?.filament_colour ?? "#fff"));
+      const { paintKind, paintSlot, project } = this.last;
+      const color = paintKind === "color" ? project.resolved.filaments[paintSlot - 1]?.filament_colour : paintSlot && PURPOSES[paintSlot === 1 ? "support_enforcer" : "support_blocker"].color;
+      this.brush.material.color.set(String(color || "#fff"));
     }
     this.draw();
   }
@@ -631,6 +648,90 @@ export class Viewport {
     const o = this.last.project.objects.find((x) => x.id === stroke.id)!;
     this.recolor(h.part, o.slot, h.part.data.paint, hit, stroke.slot);
     this.draw();
+  }
+
+  // ---- Modifiers ----
+
+  private buildMods(s: S) {
+    for (const m of this.mods.children as THREE.Mesh[]) {
+      m.geometry.dispose();
+      (m.material as THREE.Material).dispose();
+    }
+    this.mods.clear();
+    const o = s.tab === "prepare" && s.project.objects.find((x) => x.id === s.selected);
+    if (!o) return;
+    this.mods.position.set(...o.transform.translate, 0);
+    o.modifiers.forEach((m, i) => {
+      const v = m.volume;
+      let g: THREE.BufferGeometry;
+      const at = new THREE.Vector3();
+      if ("box" in v) {
+        const [a, b] = [new THREE.Vector3(...v.box.min), new THREE.Vector3(...v.box.max)];
+        g = new THREE.BoxGeometry(...b.clone().sub(a).toArray());
+        at.addVectors(a, b).multiplyScalar(0.5);
+      } else if ("cylinder" in v) {
+        g = new THREE.CylinderGeometry(v.cylinder.radius, v.cylinder.radius, v.cylinder.height, 64).rotateX(Math.PI / 2);
+        at.set(...v.cylinder.center).z += v.cylinder.height / 2;
+      } else if ("sphere" in v) {
+        g = new THREE.SphereGeometry(v.sphere.radius, 48, 32);
+        at.set(...v.sphere.center);
+      } else if ("height" in v) {
+        g = new THREE.BoxGeometry(o.info.size[0] + 4, o.info.size[1] + 4, Math.max(0.05, v.height.to - v.height.from));
+        at.set(0, 0, (v.height.from + v.height.to) / 2);
+      } else return;
+      const on = s.activeModifier === i;
+      const color = PURPOSES[m.purpose].color;
+      const body = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: on ? 0.38 : 0.2, depthWrite: false }));
+      // Drawn through the part as well, or a region inside it could not be seen.
+      const edge = new THREE.LineSegments(new THREE.EdgesGeometry(g, 30), new THREE.LineBasicMaterial({ color, transparent: true, opacity: on ? 1 : 0.6, depthTest: false }));
+      const ghost = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: on ? 0.2 : 0.08, depthWrite: false, depthTest: false }));
+      for (const x of [body, ghost, edge]) {
+        x.position.copy(at);
+        x.renderOrder = 2;
+        this.mods.add(x);
+      }
+    });
+  }
+
+  /** Picture of the parts on a clear background, for printer screens. Base64 PNG. */
+  thumbnail(size: number): string | undefined {
+    if (!this.parts.size) return undefined;
+    const box = new THREE.Box3();
+    const was = [...this.parts.values()].map((p) => ({ p, visible: p.mesh.visible, lines: p.contours.uLines.value }));
+    for (const { p } of was) {
+      p.mesh.visible = true;
+      p.contours.uLines.value = 0;
+      box.union(this.boxOf(p));
+    }
+    const shown = this.scene.children.map((c) => [c, c.visible] as const);
+    for (const [c] of shown) c.visible = c === this.partGroup || c === this.camera || (c as THREE.Light).isLight === true;
+    const { background } = this.scene;
+    this.scene.background = null;
+    const [at, turn, ratio, aspect] = [this.camera.position.clone(), this.camera.quaternion.clone(), this.renderer.getPixelRatio(), this.camera.aspect];
+    const ball = box.getBoundingSphere(new THREE.Sphere());
+    this.camera.position.copy(ball.center).addScaledVector(new THREE.Vector3(0.42, -1, 0.72).normalize(), (ball.radius * 1.02) / Math.sin(rad(this.camera.fov / 2)));
+    this.camera.lookAt(ball.center);
+    this.camera.aspect = 1;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(1);
+    this.renderer.setSize(size, size, false);
+    this.renderer.setClearColor(0, 0);
+    this.renderer.render(this.scene, this.camera);
+    const png = this.renderer.domElement.toDataURL("image/png").split(",")[1];
+    this.camera.position.copy(at);
+    this.camera.quaternion.copy(turn);
+    this.camera.aspect = aspect;
+    this.renderer.setPixelRatio(ratio);
+    this.scene.background = background;
+    for (const [c, v] of shown) c.visible = v;
+    for (const { p, visible, lines } of was) {
+      p.mesh.visible = visible;
+      p.contours.uLines.value = lines;
+    }
+    this.fit();
+    // The canvas was just used for the picture, so repaint it before the next frame is shown.
+    this.renderer.render(this.scene, this.camera);
+    return png;
   }
 
   // ---- Collisions ----

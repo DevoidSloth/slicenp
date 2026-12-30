@@ -20,7 +20,8 @@ export interface Def {
   tip: string;
 }
 export type Scope = "process" | "filament" | "printer";
-export type Defs = Record<Scope, Def[]>;
+/** `local` lists the print settings that one object or region may change. */
+export type Defs = Record<Scope, Def[]> & { local: string[] };
 
 export interface PrinterRef {
   id: string;
@@ -67,6 +68,30 @@ export interface Model {
   slot: number;
   info: ModelInfo;
   transform: Transform;
+  settings: Values;
+  modifiers: Modifier[];
+}
+export type Purpose = "settings" | "support_enforcer" | "support_blocker" | "seam_enforcer" | "seam_blocker";
+/** Relative to the object's place on the plate, z from the bed. A cylinder's center is its base. */
+export type Volume =
+  | { height: { from: number; to: number } }
+  | { box: { min: Vec3; max: Vec3 } }
+  | { cylinder: { center: Vec3; radius: number; height: number } }
+  | { sphere: { center: Vec3; radius: number } }
+  | { facets: { triangles: number[] } };
+export interface Modifier {
+  name: string;
+  purpose: Purpose;
+  volume: Volume;
+  settings: Values;
+  slot?: number | null;
+}
+export type CalibrationKind = "temperature_tower" | "flow" | "pressure_advance" | "max_flow" | "retraction";
+export type HostKind = "moonraker" | "octoprint" | "prusalink";
+export interface PrinterHost {
+  kind: HostKind;
+  url: string;
+  api_key: string;
 }
 export interface Change {
   z: number;

@@ -4,6 +4,7 @@ import { count, trim } from "../format";
 import { arrange, duplicate, remove, rename, select, setSlot, useStore } from "../store";
 import { IconButton, Swatch } from "./controls";
 import { ColorsPanel } from "./ColorsPanel";
+import { ObjectPanel } from "./ObjectPanel";
 
 export function SlotSelect({ id, slot }: { id: number; slot: number }) {
   const filaments = useStore((s) => s.project.resolved.filaments);
@@ -93,6 +94,7 @@ export function PlatePanel() {
             )}
           </section>
         )}
+        {o && <ObjectPanel key={o.id} o={o} />}
         <ColorsPanel />
       </fieldset>
     </aside>
