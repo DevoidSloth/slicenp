@@ -6,6 +6,8 @@ use crate::geom::*;
 use crate::mesh::{self, cross, dot, normalize, sub, Mesh, V3};
 use crate::plan::{self, Change, Job, Object, Progress, Role};
 use crate::profiles::{Catalog, Preset, Raw};
+use crate::calibrate;
+use crate::send::Host;
 use crate::region::{self, Modifier, Volume};
 use crate::settings::{Filament, Printer, Process};
 use crate::{strength, threemf, Error, Result};
@@ -354,10 +356,16 @@ impl Session {
 
     /// Runs a long job with progress and cancellation.
     fn run<T>(&self, f: impl FnOnce(&Progress) -> Result<T>) -> Result<T> {
-        let _one = self.busy.try_lock().map_err(|_| bad("Another calculation is still running."))?;
+        let _one = match self.busy.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(_) => return Err(bad("Another calculation is still running.")),
+        };
         self.cancel.store(false, Ordering::Relaxed);
         let report = |s: &str, x: f64| *lock(&self.progress) = (s.to_string(), x);
-        let r = f(&Progress { cancel: &self.cancel, report: &report });
+        let p = Progress { cancel: &self.cancel, report: &report };
+        // A bug in one calculation must not take the app and unsaved work down.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&p))).unwrap_or_else(|_| Err(bad("An internal error stopped the calculation. Your project is unchanged. Please report the model and settings.")));
         *lock(&self.progress) = (String::new(), 0.0);
         r
     }
@@ -418,7 +426,8 @@ impl Session {
         }))
     }
 
-    fn export(&self, path: &str) -> Result<Value> {
+    /// File content for a name ending in .gcode or .gcode.3mf.
+    fn package(&self, path: &str, picture: Option<Vec<u8>>) -> Result<Vec<u8>> {
         let o = self.output()?;
         let (job, out) = (&o.0, &o.1);
         if !out.summary.can_export {
@@ -456,14 +465,26 @@ impl Session {
                     objects: job.objects.iter().map(|o| o.name.clone()).collect(),
                     bbox: [bb.min.x, bb.min.y, bb.max.x, bb.max.y],
                     layers: out.summary.layers,
-                    thumbnail_png: None,
+                    thumbnail_png: Some(&picture.unwrap_or_else(|| crate::render::view(out, "iso", None, 512))),
                 },
             )?
         } else if l.ends_with(".gcode") {
-            out.gcode.clone().into_bytes()
+            let mut s = String::new();
+            for n in [32, 300] {
+                let b = B64.encode(crate::render::view(out, "iso", None, n));
+                s += &format!("; thumbnail begin {n}x{n} {}\n", b.len());
+                b.as_bytes().chunks(78).for_each(|c| s += &format!("; {}\n", std::str::from_utf8(c).unwrap_or_default()));
+                s += "; thumbnail end\n\n";
+            }
+            let at = out.gcode.find("; EXECUTABLE_BLOCK_START").unwrap_or(0);
+            format!("{}{s}{}", &out.gcode[..at], &out.gcode[at..]).into_bytes()
         } else {
             return Err(bad("Use a file name ending in .gcode or .gcode.3mf."));
         };
+        Ok(bytes)
+    }
+    fn export(&self, path: &str, picture: Option<Vec<u8>>) -> Result<Value> {
+        let bytes = self.package(path, picture)?;
         std::fs::write(path, &bytes).map_err(|e| bad(format!("Cannot write {path}: {e}")))?;
         Ok(json!({"path": path, "bytes": bytes.len()}))
     }
@@ -627,7 +648,17 @@ impl Session {
             "slice.run" => self.slice(),
             "slice.summary" => Ok(lock(&self.state).output.as_ref().map_or(Value::Null, |o| json!(o.1.summary))),
             "slice.preview" => self.preview(),
-            "slice.export" => self.export(&arg::<String>(&p, "path")?),
+            "slice.export" => {
+                let pic = opt::<String>(&p, "thumbnail")?.map(|t| B64.decode(t).map_err(|_| bad("The thumbnail is not valid base64."))).transpose()?;
+                self.export(&arg::<String>(&p, "path")?, pic)
+            }
+            "printer.test" => serde_json::from_value::<Host>(p).map_err(|e| bad(format!("Printer: {e}")))?.test(),
+            "printer.send" => {
+                let h: Host = serde_json::from_value(p.clone()).map_err(|e| bad(format!("Printer: {e}")))?;
+                let name = lock(&self.state).items.first().map_or("print".into(), |i| i.name.clone()) + ".gcode";
+                h.upload(&name, &self.package(&name, None)?, opt(&p, "start")?.unwrap_or(false))
+            }
+            "calibration.create" => self.calibrate(&p),
             "strength.analyze" | "strength.sweep" | "strength.optimize" => self.strength(method, &p),
             "progress" => {
                 let g = lock(&self.progress);
@@ -639,6 +670,33 @@ impl Session {
             }
             m => Err(bad(format!("Unknown method '{m}'."))),
         }
+    }
+
+    fn calibrate(&self, p: &Value) -> Result<Value> {
+        let mut st = lock(&self.state).clone();
+        let (pr, _, fs) = self.resolve(&st)?;
+        let t = calibrate::create(arg(p, "kind")?, opt(p, "from")?, opt(p, "to")?, opt(p, "step")?, &pr.settings, &fs[0].settings)?;
+        st.items.clear();
+        st.output = None;
+        st.case = None;
+        st.changes = t.changes;
+        // Test settings replace earlier ones; the filament keeps its own.
+        st.over.process = t.process;
+        st.over.filaments.resize(st.over.filaments.len().max(1), Raw::new());
+        st.over.filaments[0].extend(t.filament);
+        let c = [pr.settings.bed_origin_x + pr.settings.bed_x / 2.0, pr.settings.bed_origin_y + pr.settings.bed_y / 2.0];
+        for q in t.parts {
+            let mut m = q.mesh;
+            let (lo, hi) = m.bounds();
+            let o: V3 = std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0);
+            m.map(|v| sub(v, o));
+            st.items.push(Item { id: st.next, name: q.name, slot: 1, mesh: Arc::new(m), t: Transform { translate: [c[0] + q.at[0] + o[0], c[1] + q.at[1] + o[1]], ..Default::default() }, settings: q.settings, mods: q.mods });
+            st.next += 1;
+        }
+        let mut r = self.project(&st)?;
+        r["guide"] = json!(t.guide);
+        *lock(&self.state) = st;
+        Ok(r)
     }
 
     fn save(&self, path: &str) -> Result<Value> {
@@ -849,6 +907,42 @@ mod tests {
         assert_eq!(s.call("project.get", json!({})).unwrap()["resolved"]["process"]["np_mode"], "planar");
         assert!(s.call("model.update", json!({"id": 1, "slot": 4})).is_err());
         assert!(s.call("nope", json!({})).is_err());
+    }
+    #[test]
+    fn every_calibration_print_slices() {
+        let s = Session::new(vec![]);
+        for (printer, kinds) in [("native/Bambu Lab/P1S 0.4", 5), ("native/Creality/Ender-3 0.4", 5)] {
+            s.call("project.set", json!({"printer": printer})).unwrap();
+            for k in ["temperature_tower", "flow", "pressure_advance", "max_flow", "retraction"].iter().take(kinds) {
+                let r = s.call("calibration.create", json!({"kind": k, "to": if *k == "max_flow" { json!(9) } else { Value::Null }})).unwrap();
+                assert!(r["guide"].as_str().unwrap().len() > 40);
+                let v = s.call("slice.run", json!({})).unwrap_or_else(|e| panic!("{printer} {k}: {e}"));
+                assert_eq!(v["can_export"], true, "{printer} {k}");
+                let o = s.output().unwrap();
+                let g = &o.1.gcode;
+                match *k {
+                    "temperature_tower" => assert!(g.contains("M104 S230") && g.contains("M104 S195")),
+                    "pressure_advance" => assert!(g.matches("M900 K").count() >= 20),
+                    "max_flow" => {
+                        // Straight sides must reach the requested flow.
+                        let mut p = o.1.start;
+                        let mut top = 0f64;
+                        for c in &o.1.cmds {
+                            if let Cmd::Move(m) = c {
+                                let l = (0..3).map(|k| (m.to[k] - p[k]).powi(2)).sum::<f64>().sqrt();
+                                if l > 5.0 && m.e > 0.0 {
+                                    top = top.max(m.e * 2.405 / l * m.f);
+                                }
+                                p = m.to;
+                            }
+                        }
+                        assert!((top - 9.0).abs() < 1.0, "{top}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(s.call("calibration.create", json!({"kind": "flow", "step": 0})).is_err());
     }
     #[test]
     fn orient_lays_a_bracket_flat_and_faces_work() {

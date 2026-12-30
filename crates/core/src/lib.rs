@@ -1,5 +1,6 @@
 //! SliceNP core: non-planar slicing, toolpaths, G-code, and strength analysis.
 
+pub mod calibrate;
 pub mod collide;
 pub mod estimate;
 pub mod field;
@@ -13,6 +14,7 @@ pub mod plan;
 pub mod profiles;
 pub mod region;
 pub mod render;
+pub mod send;
 pub mod session;
 pub mod settings;
 pub mod slice;

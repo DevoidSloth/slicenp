@@ -16,3 +16,4 @@ md5 = "0.8"
 regex-lite = "0.1"
 thiserror = "2"
 base64 = "0.22"
+ureq = { version = "3", features = ["json"] }

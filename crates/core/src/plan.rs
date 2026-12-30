@@ -25,8 +25,8 @@ pub struct Object {
     pub mods: Vec<Modifier>,
 }
 
-/// From height `z` on, switch filament and/or pause.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+/// From height `z` on, switch filament, pause, run G-code or change retraction.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Change {
     pub z: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -35,6 +35,11 @@ pub struct Change {
     pub pause: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcode: Option<String>,
+    /// Retraction length in mm, used by the retraction test.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retraction: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -125,6 +130,9 @@ pub struct PlanLayer {
     /// Part outline, used to decide whether a travel needs a retraction.
     pub outline: Region,
     pub pause: Option<String>,
+    /// User G-code run at the start of the layer.
+    pub gcode: Vec<String>,
+    pub retraction: Option<f64>,
     /// Slot changes forced at the start of this layer by the user.
     pub planar: bool,
 }
@@ -1040,12 +1048,12 @@ fn assemble(job: &Job, field: Field, layers: Vec<Layer>, nominal: Vec<f64>, cove
             let c = Ctx { z, index: k as usize, h, s: walls::spacing(wd.first, h), density: if dense || k == 0 { 0.9 } else { 0.5 }, angle: 0.0, anchor: 2.0 };
             let paths = infill::fill("rectilinear", &foot, &c, &Near::default()).into_iter().map(|p| Ex::new(Role::Support, p, wd.first)).collect();
             let s = if ps.support_filament > 0 { ps.support_filament as u8 } else { job.objects[0].slot };
-            out.push(PlanLayer { layer: Layer { curved: false, zeta: z, dz: h }, z, lift: 0.0, groups: vec![Group { slot: s, paths }], outline: foot.clone(), pause: None, planar: true });
+            out.push(PlanLayer { layer: Layer { curved: false, zeta: z, dz: h }, z, lift: 0.0, groups: vec![Group { slot: s, paths }], outline: foot.clone(), pause: None, gcode: vec![], retraction: None, planar: true });
         }
     }
 
     let manual = ps.color_change_mode == "manual";
-    let mut pauses: Vec<&Change> = job.changes.iter().filter(|c| c.pause).collect();
+    let mut pauses: Vec<&Change> = job.changes.iter().filter(|c| c.pause || c.gcode.is_some() || c.retraction.is_some()).collect();
     pauses.sort_by(|a, b| a.z.total_cmp(&b.z));
     let mut pauses = pauses.into_iter().peekable();
     for (i, mut us) in units.into_iter().enumerate() {
@@ -1089,12 +1097,16 @@ fn assemble(job: &Job, field: Field, layers: Vec<Layer>, nominal: Vec<f64>, cove
             }
             groups.push(Group { slot: s, paths });
         }
-        let mut pause = None;
+        let (mut pause, mut gcode, mut retraction) = (None, vec![], None);
         while pauses.peek().is_some_and(|c| c.z <= nominal[i] + 1e-6) {
             let c = pauses.next().unwrap();
-            pause = Some(c.message.clone().unwrap_or_else(|| "Paused".into()));
+            gcode.extend(c.gcode.clone());
+            retraction = c.retraction.or(retraction);
+            if c.pause {
+                pause = Some(c.message.clone().unwrap_or_else(|| "Paused".into()));
+            }
         }
-        out.push(PlanLayer { layer: layers[i], z: nominal[i] + lift, lift, groups, outline: cover[i].clone(), pause, planar: !layers[i].curved });
+        out.push(PlanLayer { layer: layers[i], z: nominal[i] + lift, lift, groups, outline: cover[i].clone(), pause, gcode, retraction, planar: !layers[i].curved });
     }
 
     let mut plan = Plan { tower: None, first_layer: BBox2::of(&first_region), bbox: bb, layers: out, warnings: vec![], field, widths: wd, styles };

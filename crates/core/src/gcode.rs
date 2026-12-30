@@ -93,6 +93,7 @@ struct Writer<'a> {
     ps: &'a Process,
     /// Settings of the path being printed.
     style: &'a Process,
+    retraction: Option<f64>,
     mc: &'a Printer,
     cmds: Vec<Cmd>,
     pos: [f64; 3],
@@ -156,6 +157,7 @@ pub fn write(job: &Job, plan: &Plan, pr: &Progress) -> Result<Output> {
         job,
         plan,
         ps, style: ps,
+        retraction: None,
         mc,
         cmds: vec![],
         pos: [bed.min.x, bed.min.y, 10.0],
@@ -291,13 +293,7 @@ impl<'a> Writer<'a> {
     fn filament_start(&mut self) -> Result<()> {
         let f = self.fil();
         if f.enable_pressure_advance {
-            let k = f.pressure_advance;
-            self.raw(match self.mc.gcode_flavor.as_str() {
-                "klipper" => format!("SET_PRESSURE_ADVANCE ADVANCE={k:.4}"),
-                "reprapfirmware" => format!("M572 D0 S{k:.4}"),
-                "bambu" => format!("M900 K{k:.4} L1000 M10"),
-                _ => format!("M900 K{k:.4}"),
-            });
+            self.raw(crate::calibrate::pa_command(self.mc, f.pressure_advance));
         }
         let g = self.render("Filament start", &f.filament_start_gcode.clone())?;
         self.raw(g);
@@ -374,7 +370,7 @@ impl<'a> Writer<'a> {
     fn retraction(&self) -> (f64, f64, f64) {
         let (f, m) = (self.fil(), self.mc);
         let or = |a: f64, b: f64| if a >= 0.0 { a } else { b };
-        (or(f.filament_retraction_length, m.retraction_length), or(f.filament_retraction_speed, m.retraction_speed).max(1.0), or(f.filament_z_hop, m.z_hop))
+        (self.retraction.unwrap_or(or(f.filament_retraction_length, m.retraction_length)), or(f.filament_retraction_speed, m.retraction_speed).max(1.0), or(f.filament_z_hop, m.z_hop))
     }
     fn retract(&mut self, wipe: bool) {
         let (len, v, _) = self.retraction();
@@ -597,6 +593,11 @@ impl<'a> Writer<'a> {
                 let _ = writeln!(s, "M140 S{}", f.bed_temperature);
             }
             self.raw(s);
+        }
+        self.retraction = l.retraction.or(self.retraction);
+        for g in &l.gcode {
+            let g = self.render("Custom", g)?;
+            self.raw(format!("; CUSTOM_GCODE\n{g}"));
         }
         if let Some(m) = &l.pause {
             self.pause(m, None)?;

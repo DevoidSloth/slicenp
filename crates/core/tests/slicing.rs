@@ -124,9 +124,9 @@ fn collision_check_catches_a_wrong_nozzle_claim() {
 fn manual_swap_stops_once_per_change() {
     let mut j = job("native/Creality/Ender-3 0.4", shapes::cuboid(20., 20., 6.), &[("color_change_mode", json!("manual"))]);
     j.changes = vec![
-        Change { z: 2.0, slot: Some(2), pause: false, message: None },
-        Change { z: 4.0, slot: Some(3), pause: false, message: None },
-        Change { z: 5.0, slot: None, pause: true, message: Some("Insert magnet; now".into()) },
+        Change { z: 2.0, slot: Some(2), pause: false, message: None, ..Default::default() },
+        Change { z: 4.0, slot: Some(3), pause: false, message: None, ..Default::default() },
+        Change { z: 5.0, slot: None, pause: true, message: Some("Insert magnet; now".into()), ..Default::default() },
     ];
     let o = run(&j);
     assert_eq!((o.summary.changes, o.summary.manual_pauses), (2, 3));
