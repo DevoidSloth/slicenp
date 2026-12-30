@@ -522,8 +522,8 @@ impl Field {
         if let Some(s) = &self.shell {
             let r = &s.region;
             if l.curved {
-                let mn = 0.3 * l.dz;
-                let lv = level_region(bb, cell, |p| l.zeta + self.g(p) - self.floor(p) - mn);
+                // Follow the smooth pocket depth, not the steps of the body below it.
+                let lv = level_region(bb, cell, |p| l.zeta + s.depth.at(p) - 0.65 * l.dz);
                 return Some(intersect(r, &lv));
             }
             // Body: drop what the shells will cover.
@@ -644,7 +644,7 @@ fn shell_region(g: &Grid, slope: f64, tool: &ToolShape, base: f64, depth: f64, d
             // Closer than the rim, the taper takes care of it.
             let ahead = if r < rim { 0.0 } else if mask[k] { dz } else { depth + round_up };
             let brush = r.min(1.0) * slope * if r < rim { 1.0 } else { 0.0 };
-            g.h[k] - h + ahead <= tool.clearance(r) + brush + 0.05
+            g.h[k] - h + ahead <= tool.clearance(r) + brush
         };
         for b in -near..=near {
             for a in -near..=near {
@@ -668,7 +668,11 @@ fn shell_region(g: &Grid, slope: f64, tool: &ToolShape, base: f64, depth: f64, d
     let mask: Vec<f64> = mask.into_iter().map(|m| if m { 1.0 } else { -1.0 }).collect();
     let r = level_region_grid(&Grid { h: mask, ..g.clone() });
     // Flat tops gain nothing from curved shells; keep islands that really slope.
-    let r = opening(&r, 1.0);
+    // The mask follows grid cells; round it off so walls along its edge stay smooth.
+    // Shrinking only, because the area outside is not reachable.
+    let r = opening(&r, (3.0 * g.cell).max(1.0));
+    let r = offset_round(&offset_round(&r, -2.0), 1.5);
+    let r: Region = r.iter().map(|p| simplify(p, 0.05, true)).filter(|p| p.len() > 2).collect();
     let r: Region = islands(&r)
         .into_iter()
         .filter(|isl| {
@@ -710,8 +714,12 @@ fn shell_region(g: &Grid, slope: f64, tool: &ToolShape, base: f64, depth: f64, d
         }
         d.max(0.0)
     };
-    let h = (0..g.h.len()).into_par_iter().map(taper).collect();
-    (r, Grid { h, ..g.clone() })
+    let h: Vec<f64> = (0..g.h.len()).into_par_iter().map(taper).collect();
+    let mut d = Grid { h: h.clone(), ..g.clone() };
+    d.smooth(3);
+    // Smoothing may only make the pocket shallower.
+    d.h.iter_mut().zip(h).for_each(|(a, b)| *a = a.min(b));
+    (r, d)
 }
 
 #[cfg(test)]

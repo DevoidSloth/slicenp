@@ -99,10 +99,12 @@ pub struct Ex {
     pub spiral: bool,
     /// Index into `Plan::styles`.
     pub style: usize,
+    /// Position in the job's object list plus one; 0 = shared.
+    pub object: u16,
 }
 impl Ex {
     pub fn new(role: Role, pts: Path, w: f64) -> Ex {
-        Ex { role, pts, w: vec![w], shift: 0.0, thick: 1.0, flow: 1.0, speed: vec![], spiral: false, style: 0 }
+        Ex { role, pts, w: vec![w], shift: 0.0, thick: 1.0, flow: 1.0, speed: vec![], spiral: false, style: 0, object: 0 }
     }
     pub fn width(&self, i: usize) -> f64 {
         self.w[i.min(self.w.len() - 1)]
@@ -194,6 +196,7 @@ impl Progress<'_> {
 
 /// Region of one filament in one layer of one object.
 struct Cell {
+    object: u16,
     slot: u8,
     /// Style of the walls.
     style: usize,
@@ -218,12 +221,12 @@ impl Cell {
         fout.retain(|x| !x.1.is_empty());
         if !walls {
             fout.extend(fin);
-            return vec![Cell { slot: self.slot, style: self.style, region: self.region, fills: fout }];
+            return vec![Cell { object: self.object, slot: self.slot, style: self.style, region: self.region, fills: fout }];
         }
         let outside = opening(&diff(&self.region, r), 0.05);
-        let mut v = vec![Cell { slot: slot.unwrap_or(self.slot), style: f(self.style), region: inside, fills: fin }];
+        let mut v = vec![Cell { object: self.object, slot: slot.unwrap_or(self.slot), style: f(self.style), region: inside, fills: fin }];
         if !outside.is_empty() {
-            v.push(Cell { slot: self.slot, style: self.style, region: outside, fills: fout });
+            v.push(Cell { object: self.object, slot: self.slot, style: self.style, region: outside, fills: fout });
         }
         v
     }
@@ -338,7 +341,7 @@ pub fn plan(job: &Job, pr: &Progress) -> Result<Plan> {
                     .into_iter()
                     .map(|(slot, r)| (slot, windows[i].as_ref().map_or_else(|| r.clone(), |w| opening(&intersect(&r, w), 0.05))))
                     .filter(|c| !c.1.is_empty())
-                    .map(|(slot, r)| Cell { slot, style: base, fills: vec![(base, r.clone())], region: r })
+                    .map(|(slot, r)| Cell { object: oi as u16 + 1, slot, style: base, fills: vec![(base, r.clone())], region: r })
                     .collect::<Vec<_>>();
                 let c = o.mods.iter().zip(&areas).enumerate().filter(|(_, (m, a))| m.purpose == Purpose::Settings && !a[i].is_empty()).fold(c, |c, (k, (m, a))| {
                     let f = |st| styles.derive(st, (oi << 16) + k + 1, &m.settings);
@@ -425,7 +428,28 @@ fn add(to: &mut Vec<Region>, a: &[Region]) {
     }
 }
 
+/// Whether objects are printed one after the other.
+pub fn by_object(job: &Job) -> bool {
+    job.process.settings.print_sequence == "by object" && job.objects.len() > 1
+}
+
 fn validate(job: &Job, w: &mut Vec<String>) -> Result<()> {
+    let (pp, mc) = (&job.process.settings, &job.printer.settings);
+    let set = p2(pp.manual_park_x, pp.manual_park_y);
+    if set.x >= 0.0 && set.y >= 0.0 && contains(&exclude_region(mc), set) {
+        return Err(Error::Slice(format!("The park position {:.0}, {:.0} lies in an area this printer reserves. Choose another, or set it to -1 for automatic.", set.x, set.y)));
+    }
+    if by_object(job) {
+        if job.process.settings.raft_layers > 0 {
+            return Err(Error::Slice("Printing by object does not work with a raft. Turn off the raft or print by layer.".into()));
+        }
+        let mut h: Vec<f64> = job.objects.iter().map(|o| o.mesh.bounds().1[2]).collect();
+        h.sort_by(f64::total_cmp);
+        let limit = job.printer.settings.np_gantry_height;
+        if h[h.len() - 2] > limit {
+            return Err(Error::Slice(format!("Printing by object allows only the tallest object to be higher than {limit:.0} mm, the space below the gantry. Print by layer instead.")));
+        }
+    }
     let (ps, mc) = (&job.process.settings, &job.printer.settings);
     let e = |m: String| Err(Error::Slice(m));
     if job.objects.is_empty() {
@@ -635,7 +659,11 @@ struct Unit {
 
 impl LayerCx<'_> {
     fn units(&self, i: usize, cells: &[Cell]) -> Vec<Unit> {
-        let mut out: Vec<Unit> = cells.iter().flat_map(|c| islands(&c.region).into_iter().map(|isl| self.island(i, c, &isl)).collect::<Vec<_>>()).collect();
+        let mut out: Vec<Unit> = cells.iter().flat_map(|c| islands(&c.region).into_iter().map(|isl| {
+            let mut u = self.island(i, c, &isl);
+            u.walls.iter_mut().map(|w| &mut w.1).chain(&mut u.gaps).chain(&mut u.fills).chain(&mut u.ironing).for_each(|e| e.object = c.object);
+            u
+        }).collect::<Vec<_>>()).collect();
         out.extend(self.support_units(i));
         out
     }
@@ -798,7 +826,7 @@ impl LayerCx<'_> {
         let near = Near::default();
         let mut push = |role: Role, r: &Region, pat: &str, w: f64, a: f64, flow: f64| {
             for isl in islands(&clip(r, w)) {
-                for p in infill::fill(pat, &isl, &ctx(w, 1.0, a), &near) {
+                for p in infill::fill(pat, &isl, &ctx(w, if role == Role::Bridge { ps.bridge_density / 100.0 } else { 1.0 }, a), &near) {
                     if path_len(&p, false) > w * 0.3 {
                         let mut e = Ex::new(role, p, w);
                         e.flow = flow;
@@ -1109,8 +1137,23 @@ fn assemble(job: &Job, field: Field, layers: Vec<Layer>, nominal: Vec<f64>, cove
         out.push(PlanLayer { layer: layers[i], z: nominal[i] + lift, lift, groups, outline: cover[i].clone(), pause, gcode, retraction, planar: !layers[i].curved });
     }
 
+    // Supports and brims belong to the object they stand next to.
+    let boxes: Vec<BBox2> = job.objects.iter().map(|o| { let (l, h) = o.mesh.bounds(); BBox2 { min: p2(l[0], l[1]), max: p2(h[0], h[1]) } }).collect();
+    for e in out.iter_mut().flat_map(|l| &mut l.groups).flat_map(|g| &mut g.paths) {
+        if e.object == 0 && matches!(e.role, Role::Support | Role::SupportInterface | Role::Brim) && !e.pts.is_empty() {
+            let far = |b: &BBox2| e.pts[0].dist(p2(e.pts[0].x.clamp(b.min.x, b.max.x), e.pts[0].y.clamp(b.min.y, b.max.y)));
+            e.object = (0..boxes.len()).min_by(|&a, &b| far(&boxes[a]).total_cmp(&far(&boxes[b]))).map_or(0, |k| k as u16 + 1);
+        }
+    }
     let mut plan = Plan { tower: None, first_layer: BBox2::of(&first_region), bbox: bb, layers: out, warnings: vec![], field, widths: wd, styles };
-    plan.tower = tower(job, &plan, &mut warnings);
+    if !by_object(job) {
+        plan.tower = tower(job, &plan, &mut warnings);
+    }
+    if let Some(t) = &plan.tower {
+        // Bed levelling must cover the tower as well.
+        plan.first_layer.add(t.rect.min);
+        plan.first_layer.add(t.rect.max);
+    }
     plan.warnings = warnings;
     Ok(plan)
 }

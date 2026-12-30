@@ -86,7 +86,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(Opened::default())
         .setup(|app| {
-            // Packs shipped with the app come first, then the user's own.
+            // Packs are only shipped when built with tauri.packs.conf.json. The user's own come from the settings folder.
             let packs = [app.path().resolve("packs", BaseDirectory::Resource), app.path().app_config_dir().map(|d| d.join("packs"))];
             app.manage(Arc::new(Session::new(packs.into_iter().flatten().collect())));
             open_files(app.handle(), std::env::args_os().skip(1).map(PathBuf::from));

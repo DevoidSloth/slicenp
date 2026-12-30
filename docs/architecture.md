@@ -63,6 +63,7 @@ Lengths mm, angles degrees, forces N, stresses MPa. Slots are 1-based. Binary ar
 | `slice.image` | `{view?: iso/top/front/side/section, layer?, size?}` | `{mime, data: base64 PNG}` |
 | `slice.export` | `{path, thumbnail?: base64 PNG}` ending `.gcode` or `.gcode.3mf` | `{path, bytes}` |
 | `calibration.create` | `{kind: temperature_tower/flow/pressure_advance/max_flow/retraction, from?, to?, step?}` | replaces the plate; as `project.get` plus `guide` |
+| `calibration.end` | | restores the plate and settings from before the test; loading a model does this too. `project.get.calibrating` tells whether a test is active |
 | `printer.test` | `{kind: moonraker/octoprint/prusalink, url, api_key?}` | `{ok, info}` |
 | `printer.send` | as above plus `{start?: bool}` | `{ok, name}` |
 | `strength.analyze` | `LoadCase` | `StrengthReport` |
