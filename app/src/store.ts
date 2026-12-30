@@ -575,7 +575,7 @@ export const redo = () => replay("redo");
 
 async function job(kind: Busy["kind"], title: string, run: () => Promise<void>) {
   if (get().busy) return;
-  set({ busy: { kind, title, stage: "", fraction: 0, cancelling: false }, picking: null });
+  set({ busy: { kind, title, stage: "", fraction: 0, cancelling: false }, picking: null, toasts: get().toasts.filter((t) => t.kind !== "error") });
   let live = true;
   const poll = async () => {
     while (live) {

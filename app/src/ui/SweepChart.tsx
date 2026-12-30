@@ -16,7 +16,7 @@ function niceTop(v: number) {
 const reach = (r: SweepRow) => (r.printable ? r.angle : Math.sign(r.angle) * Math.min(Math.abs(r.angle), r.limited_angle));
 const naming = (r: SweepRow) => {
   const a = `${trim(reach(r), 1)}°`;
-  if (r.mode === "tilt") return `${a} tilt towards ${r.azimuth}°`;
+  if (r.mode === "tilt") return `${trim(Math.abs(reach(r)), 1)}° tilt towards ${(r.azimuth + (r.angle < 0 ? 180 : 0)) % 360}°`;
   if (r.mode === "cone") return `${a} cone`;
   return r.mode === "wave" ? `Waves up to ${a}` : "Flat layers";
 };

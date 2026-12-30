@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Pause, Plus } from "lucide-react";
+import { Code, Pause, Plus } from "lucide-react";
 import type { Change } from "../api/types";
 import { setChanges, slotColor, useStore } from "../store";
 import { ChangeEditor } from "./ColorsPanel";
@@ -148,9 +148,9 @@ export function LayerRail({ onHover }: { onHover: (z: number | null) => void }) 
             </div>
           ))}
         {project.changes.map((c, i) => (
-          <button key={i} type="button" className="rail-change" style={{ top: y(Math.min(c.z, top)) }} aria-label={`Edit ${c.slot ? `change to filament ${c.slot}` : "pause"} at ${c.z} mm`} disabled={!!busy} onClick={(e) => setEdit({ index: i, anchor: e.currentTarget.getBoundingClientRect() })}>
+          <button key={i} type="button" className="rail-change" style={{ top: y(Math.min(c.z, top)) }} aria-label={`Edit ${c.slot ? `change to filament ${c.slot}` : c.pause ? "pause" : "G-code"} at ${c.z} mm`} disabled={!!busy} onClick={(e) => setEdit({ index: i, anchor: e.currentTarget.getBoundingClientRect() })}>
             {c.slot ? <i style={{ background: slotColor(c.slot) }} /> : null}
-            {c.pause || !c.slot ? <Pause size={11} /> : null}
+            {c.pause ? <Pause size={11} /> : !c.slot ? <Code size={11} /> : null}
           </button>
         ))}
         {over !== null && !near && !busy && over > 0 && (

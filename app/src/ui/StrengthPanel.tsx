@@ -242,7 +242,7 @@ function Orientations({ o }: { o: Optimized }) {
             ))}
         </tbody>
       </table>
-      <p className="hint">Predicted with flat layers. Turning the part clears its faces and loads.</p>
+      <p className="hint">Quick estimates for comparing sides with each other, not with the results above. Turning the part clears its faces and loads.</p>
     </details>
   );
 }

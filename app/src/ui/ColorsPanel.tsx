@@ -1,8 +1,8 @@
-import { Pause, Trash2, TriangleAlert } from "lucide-react";
+import { Code, Pause, Trash2, TriangleAlert } from "lucide-react";
 import type { Change } from "../api/types";
 import { plural } from "../format";
 import { setChanges, setValues, slotColor, useStore } from "../store";
-import { IconButton, NumberInput, Segmented, Swatch } from "./controls";
+import { IconButton, NumberInput, Segmented, Swatch, TextInput } from "./controls";
 
 /** Swaps implied by the change list alone. Parts that share layers in different colors need the slicer to count. */
 function useSwaps() {
@@ -23,6 +23,7 @@ function useSwaps() {
 
 export function ChangeEditor({ change, onChange, onRemove, max }: { change: Change; onChange: (c: Change) => void; onRemove: () => void; max: number }) {
   const filaments = useStore((s) => s.project.resolved.filaments);
+  const mode = useStore((s) => s.mode);
   return (
     <div className="change-editor">
       <div className="row">
@@ -35,19 +36,25 @@ export function ChangeEditor({ change, onChange, onRemove, max }: { change: Chan
             <Swatch color={String(f.filament_colour)} n={i + 1} />
           </button>
         ))}
-        <button type="button" aria-pressed={!change.slot} onClick={() => onChange({ z: change.z, pause: true, message: change.message })}>
+        <button type="button" aria-pressed={!change.slot} onClick={() => onChange({ ...change, slot: undefined, pause: change.gcode ? change.pause : true })}>
           Same filament
         </button>
       </div>
       {filaments.length < 2 && <p className="hint">Add a second filament to change color here.</p>}
       <label className="check">
-        <input type="checkbox" checked={!!change.pause} disabled={!change.slot} onChange={(e) => onChange({ ...change, pause: e.target.checked || undefined })} />
+        <input type="checkbox" checked={!!change.pause} disabled={!change.slot && !change.gcode} onChange={(e) => onChange({ ...change, pause: e.target.checked || undefined })} />
         Pause the print here
       </label>
       <label className="stack">
         Message on the printer
         <input className="text" defaultValue={change.message ?? ""} placeholder="Optional" onBlur={(e) => e.target.value !== (change.message ?? "") && onChange({ ...change, message: e.target.value || undefined })} />
       </label>
+      {(mode === "expert" || change.gcode) && (
+        <label className="stack">
+          G-code at this height
+          <TextInput long value={change.gcode ?? ""} onCommit={(v) => onChange({ ...change, gcode: v.trim() ? v : undefined, pause: change.pause || (!change.slot && !v.trim()) || undefined })} />
+        </label>
+      )}
       <button type="button" className="plain" onClick={onRemove}>
         <Trash2 size={13} /> Remove
       </button>
@@ -84,9 +91,9 @@ export function ColorsPanel() {
       <ul className="changes">
         {project.changes.map((c, i) => (
           <li key={i}>
-            {c.slot ? <Swatch color={slotColor(c.slot)} n={c.slot} /> : <Pause size={14} />}
+            {c.slot ? <Swatch color={slotColor(c.slot)} n={c.slot} /> : c.pause ? <Pause size={14} /> : <Code size={14} />}
             <NumberInput label="Height of change" value={c.z} min={0} step={0.2} unit="mm" onCommit={(z) => void setChanges(project.changes.map((x, k) => (k === i ? { ...x, z } : x)))} />
-            <span className="change-text">{c.message || (c.slot ? (c.pause ? "Change and pause" : "Change") : "Pause")}</span>
+            <span className="change-text">{c.message || (c.slot ? (c.pause ? "Change and pause" : "Change") : c.pause ? "Pause" : (c.gcode?.split("\n")[0] ?? (c.retraction !== undefined ? `Retraction ${+c.retraction.toFixed(2)} mm` : "")))}</span>
             <IconButton label={`Remove change at ${c.z} mm`} onClick={() => void setChanges(project.changes.filter((_, k) => k !== i))}>
               <Trash2 size={13} />
             </IconButton>

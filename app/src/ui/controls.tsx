@@ -213,6 +213,8 @@ export interface Choice {
   group?: string;
   detail?: string;
   tag?: string;
+  /** Extra words to find it by. */
+  words?: string;
 }
 /** Searchable picker for preset lists, which can hold thousands of entries. */
 export function Picker({ label, value, choices, onPick, placeholder, disabled }: { label: string; value: string; choices: Choice[]; onPick: (id: string) => void; placeholder?: string; disabled?: boolean }) {
@@ -224,7 +226,7 @@ export function Picker({ label, value, choices, onPick, placeholder, disabled }:
   const id = useId();
   const current = choices.find((c) => c.id === value);
   const words = q.toLowerCase().split(/\s+/).filter(Boolean);
-  const found = anchor ? choices.filter((c) => words.every((w) => `${c.group ?? ""} ${c.name} ${c.tag ?? ""} ${c.detail ?? ""}`.toLowerCase().includes(w))) : [];
+  const found = anchor ? choices.filter((c) => words.every((w) => `${c.group ?? ""} ${c.name} ${c.tag ?? ""} ${c.detail ?? ""} ${c.words ?? ""}`.toLowerCase().includes(w))) : [];
   const from = Math.max(0, Math.min(at - 100, found.length - 300));
   const shown = found.slice(from, from + 300);
   useEffect(() => {

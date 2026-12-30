@@ -11,7 +11,7 @@ const HOSTS: Record<HostKind, { name: string; url: string; key: string }> = {
 };
 
 /** Upload to a printer on the network. A print starts only if asked for each time. */
-export function SendDialog({ onClose, thumbnail }: { onClose: () => void; thumbnail: () => string | undefined }) {
+export function SendDialog({ onClose }: { onClose: () => void }) {
   const printer = useStore((s) => s.project.printer);
   const [host, setHost] = useState<PrinterHost>(() => loadHost(printer) ?? { kind: "moonraker", url: "", api_key: "" });
   const [start, setStart] = useState(false);
@@ -30,7 +30,7 @@ export function SendDialog({ onClose, thumbnail }: { onClose: () => void; thumbn
         const info = typeof r.info === "string" ? r.info : "";
         setNote({ ok: r.ok, text: info || (r.ok ? "Connected." : "The printer did not accept the connection.") });
       } else {
-        const r = await call<{ ok: boolean; name: string }>("printer.send", { ...target(), start, thumbnail: thumbnail() });
+        const r = await call<{ ok: boolean; name: string }>("printer.send", { ...target(), start });
         if (!r.ok) throw new Error("The printer did not accept the file.");
         toast(start ? `Sent ${r.name} and started printing.` : `Uploaded ${r.name}. Start it from the printer.`);
         onClose();
