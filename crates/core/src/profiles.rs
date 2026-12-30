@@ -479,6 +479,34 @@ fn native_process(name: &str, pr: &Printer) -> Option<Preset<Process>> {
     Some(Preset { raw: p.to_map(), settings: p })
 }
 
+/// The profile's pause command, or the firmware's own if the profile has none that
+/// stops it. Many profiles inherit M601 (Prusa only) or M400 U1 (Bambu only), and a
+/// manual filament swap must never run on without stopping.
+fn pause_code(code: &str, flavor: &str, prusa: bool) -> String {
+    let words = |l: &str| l.split(';').next().unwrap_or("").trim().to_uppercase();
+    let stops = code.lines().map(words).filter(|l| !l.is_empty()).any(|l| {
+        let c = l.split_whitespace().next().unwrap_or("");
+        match flavor {
+            "bambu" => l.starts_with("M400 U1"),
+            "klipper" => matches!(c, "PAUSE" | "M25" | "M600"),
+            "reprapfirmware" => matches!(c, "M226" | "M25" | "M600"),
+            _ => prusa && c == "M601" || c.starts_with('M') && !matches!(c, "M601" | "M400"),
+        }
+    });
+    if stops {
+        return code.trim().into();
+    }
+    match flavor {
+        "bambu" => "M400 U1",
+        "klipper" => "PAUSE",
+        "reprapfirmware" => "M226",
+        "repetier" => "M600",
+        _ if prusa => "M601",
+        _ => "M0",
+    }
+    .into()
+}
+
 fn import_printer(r: &Raw) -> Printer {
     let mut p = Printer::default();
     p.apply(r);
@@ -525,15 +553,7 @@ fn import_printer(r: &Raw) -> Printer {
     if p.min_layer_height < 0.011 {
         p.min_layer_height = p.nozzle_diameter * 0.2;
     }
-    if p.machine_pause_gcode.trim().is_empty() {
-        p.machine_pause_gcode = match p.gcode_flavor.as_str() {
-            "bambu" => "M400 U1",
-            "klipper" => "PAUSE",
-            "reprapfirmware" => "M226",
-            _ => "M0",
-        }
-        .into();
-    }
+    p.machine_pause_gcode = pause_code(&s(r, "machine_pause_gcode"), &p.gcode_flavor, model.contains("Prusa") || s(r, "printer_settings_id").contains("Prusa"));
     p
 }
 
@@ -606,6 +626,10 @@ fn import_process(r: &Raw, pr: &Printer) -> Process {
         m.insert("brim_type".into(), json!("outer_only"));
     }
     p.apply(&m);
+    // Some small-nozzle printers list a process made for a larger nozzle.
+    let cap = |f: f64| (pr.nozzle_diameter * f * 100.0 + 1e-6).floor() / 100.0;
+    p.layer_height = p.layer_height.min(cap(0.8));
+    p.initial_layer_print_height = p.initial_layer_print_height.min(cap(0.8));
     p
 }
 
@@ -645,5 +669,17 @@ mod tests {
         assert_eq!(c.filament("t/V/F @M", "High Temp Plate").unwrap().settings.bed_temperature, 80);
         assert!(c.filaments(id).iter().any(|f| f.name == "F"));
         assert!(c.processes(id)[0].default);
+    }
+    #[test]
+    fn pause_commands() {
+        let f = pause_code;
+        assert_eq!(f("M400 U1", "bambu", false), "M400 U1");
+        assert_eq!(f("M400 U1", "marlin2", true), "M601");
+        assert_eq!(f("M601", "marlin", false), "M0");
+        assert_eq!(f("M601", "klipper", false), "PAUSE");
+        assert_eq!(f("", "reprapfirmware", false), "M226");
+        assert_eq!(f("G91\nG1 Z10\nG90", "repetier", false), "M600");
+        assert_eq!(f("; pause print\nM2000", "marlin", false), "; pause print\nM2000");
+        assert_eq!(f("M25 ;pause print", "marlin", false), "M25 ;pause print");
     }
 }
