@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { ArrowDownToLine, Brush, CopyPlus, Expand, Move, MousePointer2, RotateCw, Scaling, Trash2, TriangleAlert, WandSparkles, X } from "lucide-react";
+import { ArrowDownToLine, Brush, CopyPlus, Expand, Move, MousePointer2, RotateCw, Scaling, Trash2, TriangleAlert, WandSparkles } from "lucide-react";
 import type { Model, Transform, Vec3 } from "../api/types";
 import { pickModels } from "../api/files";
 import { trim } from "../format";
-import { cancel, duplicate, loadModels, orient, remove, setTool, setTransform, slotColor, useStore, PURPOSES, type Tool } from "../store";
+import { cancel, duplicate, endCalibration, loadModels, orient, remove, setTool, setTransform, slotColor, useStore, PURPOSES, type Tool } from "../store";
 import { Viewport } from "../three/Viewport";
 import type { Range } from "../three/Beads";
 import { IconButton, NumberInput, Segmented, Swatch } from "./controls";
@@ -282,11 +282,14 @@ export function PlateView({ view, onRange, dropping }: { view: RefObject<Viewpor
           </button>
         </div>
       )}
-      {guide && tab !== "strength" && !none && (
+      {project.calibrating && (
         <div className="guide" role="note">
-          <span>{guide}</span>
-          <button type="button" aria-label="Close the guide" onClick={() => useStore.setState({ guide: "" })}>
-            <X size={14} />
+          <div>
+            <strong>Calibration print</strong>
+            <p>{guide || "Your own plate and settings are set aside."}</p>
+          </div>
+          <button type="button" className="button" disabled={!!busy} onClick={() => void endCalibration()}>
+            Back to my project
           </button>
         </div>
       )}

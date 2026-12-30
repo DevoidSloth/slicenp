@@ -4,9 +4,9 @@ import { bytes, f32, u32 } from "./api/b64";
 import { isTauri } from "@tauri-apps/api/core";
 import { Euler, MathUtils, Matrix4, Quaternion, Vector3 } from "three";
 import { rotation } from "./three/rotation";
-import { bambuOpen, bambuTemp, type Source } from "./api/files";
+import { bambuOpen, bambuTemp, openPacksDir, type Source } from "./api/files";
 import type {
-  CalibrationKind, Change, Defs, Face, LoadCase, Model, Optimized, PackRef, PresetRef, Preview, PrinterRef, Progress, Project, ProjectPatch,
+  CalibrationKind, Change, ImportReport, Defs, Face, LoadCase, Model, Optimized, PackRef, PresetRef, Preview, PrinterRef, Progress, Project, ProjectPatch,
   RawPreview, Scope, StrengthReport, Summary, Sweep, Transform, Value, Values, Vec3, Level, Pick3, Modifier, PrinterHost, Purpose,
 } from "./api/types";
 
@@ -93,6 +93,7 @@ interface State {
   activeModifier: number | null;
   /** How to read the calibration print on the plate. */
   guide: string;
+  managingPresets: boolean;
   brush: number;
   undo: Step[];
   redo: Step[];
@@ -129,7 +130,7 @@ interface State {
 }
 
 const empty: Project = {
-  printer: "", process: "", filaments: [], changes: [], objects: [],
+  printer: "", process: "", filaments: [], changes: [], objects: [], calibrating: false,
   overrides: { printer: {}, process: {}, filaments: [] },
   resolved: { printer: {}, process: {}, filaments: [] },
 };
@@ -154,6 +155,7 @@ export const useStore = create<State>(() => ({
   paintKind: "color",
   activeModifier: null,
   guide: "",
+  managingPresets: false,
   brush: 3,
   undo: [],
   redo: [],
@@ -404,7 +406,9 @@ export const loadModels = (files: Source[]) =>
       for (const f of files) await call("model.load", f);
       const p = await call<Project>("project.get");
       const fresh = p.objects.filter((o) => !before.has(o.id));
-      await syncObjects(p.objects);
+      // Loading a model during a calibration print brings the user's own project back.
+      if (get().project.calibrating && !p.calibrating) await replaced();
+      else await syncObjects(p.objects);
       touch();
       if (fresh.length) set({ selected: fresh[0].id });
     } finally {
@@ -662,6 +666,14 @@ export async function calibrate(p: { kind: CalibrationKind; from?: number; to?: 
   return ok;
 }
 
+export const endCalibration = () =>
+  guard(() =>
+    enqueue(async () => {
+      await call("calibration.end");
+      await replaced();
+    }),
+  );
+
 // ---- Strength ----
 
 export function loadCase(): LoadCase {
@@ -718,6 +730,39 @@ export function turnUp(id: ModelId, up: Face) {
   void setTransform(id, { ...o.transform, rotate: [e.x, e.y, e.z].map((v) => +MathUtils.radToDeg(v).toFixed(3)) as Vec3 });
 }
 
+// ---- Presets ----
+
+/** Takes a project whose preset lists have changed. */
+async function relisted(p: Project) {
+  catalogFor = "";
+  set({ printers: await call<PrinterRef[]>("catalog.printers") });
+  await adopt(p);
+}
+export async function savePreset(kind: Scope, name: string, slot: number, overwrite: boolean): Promise<boolean> {
+  let ok = false;
+  await guard(() =>
+    enqueue(async () => {
+      await relisted(await call<Project>("preset.save", { kind, name, slot, overwrite }));
+      toast(`Saved preset ${name}`);
+      ok = true;
+    }),
+  );
+  return ok;
+}
+export const deletePreset = (id: string) => enqueue(async () => relisted(await call<Project>("preset.delete", { id })));
+export const importPresets = (path: string, overwrite: boolean) =>
+  enqueue(async () => {
+    const r = await call<ImportReport>("preset.import", { path, overwrite });
+    await relisted(await call<Project>("project.get"));
+    // A replaced preset may be the one in use.
+    if (overwrite && r.imported.length) touch();
+    return r;
+  });
+export const exportPreset = async (id: string, path: string) => {
+  await call("preset.export", { id, path });
+  toast(`Exported ${path.split(/[\\/]/).pop()}`);
+};
+
 // ---- Projects ----
 
 /** Everything on the plate was exchanged for something else. */
@@ -737,4 +782,5 @@ export const saveProject = (path: string) =>
     await call("project.save", { path });
     toast(`Saved ${path.split(/[\\/]/).pop()}`);
   });
+export const openPacks = () => guard(openPacksDir);
 export const native = isTauri();

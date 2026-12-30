@@ -217,7 +217,7 @@ export interface Choice {
   words?: string;
 }
 /** Searchable picker for preset lists, which can hold thousands of entries. */
-export function Picker({ label, value, choices, onPick, placeholder, disabled }: { label: string; value: string; choices: Choice[]; onPick: (id: string) => void; placeholder?: string; disabled?: boolean }) {
+export function Picker({ label, value, choices, onPick, placeholder, disabled, footer }: { footer?: ReactNode; label: string; value: string; choices: Choice[]; onPick: (id: string) => void; placeholder?: string; disabled?: boolean }) {
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
   const [q, setQ] = useState("");
   const [at, setAt] = useState(0);
@@ -299,6 +299,11 @@ export function Picker({ label, value, choices, onPick, placeholder, disabled }:
             })}
             {!found.length && <li className="empty">Nothing matches “{q}”.</li>}
           </ul>
+          {footer && (
+            <div className="picker-foot" onClick={(e) => (e.target as HTMLElement).closest("button") && close()}>
+              {footer}
+            </div>
+          )}
         </Popover>
       )}
     </>
