@@ -11,6 +11,7 @@ pub mod mesh;
 pub mod native;
 pub mod plan;
 pub mod profiles;
+pub mod region;
 pub mod render;
 pub mod session;
 pub mod settings;
