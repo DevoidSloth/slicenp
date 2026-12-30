@@ -25,8 +25,15 @@ fn take_opened_files(opened: State<Opened>) -> Vec<String> {
     std::mem::take(&mut *opened.0.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Settings folder. SLICENP_CONFIG_DIR moves it, for portable installs and tests.
+fn config_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    match std::env::var_os("SLICENP_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        Some(d) => Ok(d.into()),
+        None => app.path().app_config_dir().map_err(|e| e.to_string()),
+    }
+}
 fn user_packs(app: &AppHandle) -> Result<PathBuf, String> {
-    app.path().app_config_dir().map(|d| d.join("packs")).map_err(|e| e.to_string())
+    Ok(config_dir(app)?.join("packs"))
 }
 #[tauri::command]
 fn packs_dir(app: AppHandle) -> Result<String, String> {
@@ -101,8 +108,9 @@ pub fn run() {
         .manage(Opened::default())
         .setup(|app| {
             // Packs are only shipped when built with tauri.packs.conf.json. The user's own come from the settings folder.
-            let packs = [app.path().resolve("packs", BaseDirectory::Resource), user_packs(app.handle()).map_err(|_| tauri::Error::UnknownPath)];
-            app.manage(Arc::new(Session::new(packs.into_iter().flatten().collect())));
+            let packs = [app.path().resolve("packs", BaseDirectory::Resource).ok(), user_packs(app.handle()).ok()];
+            let presets = config_dir(app.handle()).ok().map(|d| d.join("presets"));
+            app.manage(Arc::new(Session::with_user(packs.into_iter().flatten().collect(), presets)));
             open_files(app.handle(), std::env::args_os().skip(1).map(PathBuf::from));
             Ok(())
         })

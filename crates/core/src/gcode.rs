@@ -1028,7 +1028,7 @@ fn emit(w: &Writer, start: [f64; 3], t: &[f64], prep: f64, sum: &Summary) -> Str
         let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { &s };
         let _ = write!(o, " {c}{}", if s == "-0" { "0" } else { s });
     };
-    let arcs = ps.enable_arc_fitting && ["marlin", "marlin2", "klipper", "reprapfirmware"].contains(&mc.gcode_flavor.as_str());
+    let arcs = ps.enable_arc_fitting && ["marlin", "marlin2", "bambu", "klipper", "reprapfirmware"].contains(&mc.gcode_flavor.as_str());
     let mut done = 0;
     for (ci, (c, dt)) in w.cmds.iter().zip(t).enumerate() {
         elapsed += dt;

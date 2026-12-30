@@ -6,6 +6,7 @@ use crate::geom::*;
 use crate::mesh::{self, cross, dot, normalize, sub, Mesh, V3};
 use crate::plan::{self, Change, Job, Object, Progress, Role};
 use crate::profiles::{Catalog, Preset, Raw};
+use crate::user::{self, Kind, Store, UserPreset};
 use crate::calibrate;
 use crate::send::Host;
 use crate::region::{self, Modifier, Volume};
@@ -170,8 +171,17 @@ impl Item {
 
 impl Session {
     pub fn new(pack_dirs: Vec<PathBuf>) -> Session {
+        Session::with_user(pack_dirs, None)
+    }
+    /// `user` is the folder for the user's own presets. Without it they last as long as the session.
+    pub fn with_user(pack_dirs: Vec<PathBuf>, user: Option<PathBuf>) -> Session {
         let dirs: Vec<&FsPath> = pack_dirs.iter().map(|p| p.as_path()).collect();
-        let (catalog, pack_errors) = Catalog::load(&dirs);
+        let (mut catalog, mut pack_errors) = Catalog::load(&dirs);
+        if let Some(d) = user {
+            let (store, e) = Store::open(d);
+            pack_errors.extend(e);
+            catalog.user = store.into();
+        }
         let s = Session { catalog, pack_errors, state: Default::default(), progress: Default::default(), cancel: AtomicBool::new(false), busy: Mutex::new(()) };
         {
             let mut st = lock(&s.state);
@@ -192,7 +202,7 @@ impl Session {
             let n = st.filaments.len().max(1);
             // Built-in filaments work on every printer; keep those.
             st.filaments.resize(n, id.clone());
-            st.filaments.iter_mut().filter(|f| !f.starts_with("native/")).for_each(|f| *f = id.clone());
+            st.filaments.iter_mut().filter(|f| !f.starts_with("native/") && !f.starts_with("user/")).for_each(|f| *f = id.clone());
         }
     }
 
@@ -547,6 +557,21 @@ impl Session {
             "catalog.filaments" => Ok(json!(self.catalog.filaments(&arg::<String>(&p, "printer")?))),
             "catalog.processes" => Ok(json!(self.catalog.processes(&arg::<String>(&p, "printer")?))),
             "catalog.packs" => Ok(json!(self.catalog.packs())),
+            "preset.list" => Ok(json!(self.store().list().iter().map(|u| json!({"id": u.id(), "kind": u.kind, "name": u.name, "base": u.base, "values": u.values})).collect::<Vec<_>>())),
+            "preset.save" => self.preset_save(&p),
+            "preset.delete" => self.preset_delete(&p),
+            "preset.import" => self.preset_import(&p),
+            "preset.sources" => Ok(json!(user::other_slicers().into_iter().map(|(n, d)| {
+                let mut f = vec![];
+                user::json_files(&d, 6, &mut f);
+                json!({"name": n, "path": d, "files": f.len()})
+            }).collect::<Vec<_>>())),
+            "preset.export" => {
+                let (id, path): (String, String) = (arg(&p, "id")?, arg(&p, "path")?);
+                let u = self.store().get(&id).cloned().ok_or_else(|| bad(format!("There is no preset '{id}'.")))?;
+                std::fs::write(&path, serde_json::to_vec_pretty(&u)?).map_err(|e| bad(format!("Cannot write {path}: {e}")))?;
+                Ok(json!({"path": path}))
+            }
             "settings.defs" => Ok(json!({"local": region::local_keys(), "process": Process::defs(), "filament": Filament::defs(), "printer": Printer::defs()})),
             "project.get" => self.project(&lock(&self.state).clone()),
             "project.set" => self.set(&p),
@@ -718,8 +743,161 @@ impl Session {
         Ok(r)
     }
 
+    fn store(&self) -> std::sync::RwLockReadGuard<'_, Store> {
+        self.catalog.user.read().unwrap_or_else(|e| e.into_inner())
+    }
+    fn store_mut(&self) -> std::sync::RwLockWriteGuard<'_, Store> {
+        self.catalog.user.write().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Stores the current preset with its changes under a new name and switches to it.
+    fn preset_save(&self, p: &Value) -> Result<Value> {
+        let kind: Kind = arg(p, "kind")?;
+        let slot = opt::<usize>(p, "slot")?.unwrap_or(1);
+        let name = user::check_name(&arg::<String>(p, "name")?)?;
+        let mut st = lock(&self.state).clone();
+        self.resolve(&st)?;
+        let id = match kind {
+            Kind::Printer => st.printer.clone(),
+            Kind::Process => st.process.clone(),
+            Kind::Filament => st.filaments.get(slot.wrapping_sub(1)).cloned().ok_or_else(|| bad(format!("There is no filament slot {slot}.")))?,
+        };
+        let mut over = match kind {
+            Kind::Printer => std::mem::take(&mut st.over.printer),
+            Kind::Process => std::mem::take(&mut st.over.process),
+            Kind::Filament => st.over.filaments.get_mut(slot - 1).map(std::mem::take).unwrap_or_default(),
+        };
+        // Color is a property of the slot, not of the material.
+        let color = if kind == Kind::Filament { over.remove("filament_colour") } else { None };
+        let old = self.store().get(&id).cloned();
+        let mut u = old.unwrap_or(UserPreset { kind, name: String::new(), base: id, values: Raw::new(), extra: Raw::new() });
+        u.name = name;
+        u.values.extend(over);
+        let new = u.id();
+        self.store_mut().put(u, opt(p, "overwrite")?.unwrap_or(false))?;
+        match kind {
+            Kind::Printer => st.printer = new,
+            Kind::Process => st.process = new,
+            Kind::Filament => {
+                st.filaments[slot - 1] = new;
+                if let Some(c) = color {
+                    st.over.filaments[slot - 1].insert("filament_colour".into(), c);
+                }
+            }
+        }
+        let r = self.project(&st)?;
+        *lock(&self.state) = st;
+        Ok(r)
+    }
+    /// Replaces a user preset by its base plus overrides wherever the project uses it.
+    fn unfold(st: &mut State, u: &UserPreset) {
+        let id = u.id();
+        let merge = |o: &mut Raw| {
+            let mut v = u.values.clone();
+            v.extend(std::mem::take(o));
+            *o = v;
+        };
+        if st.printer == id {
+            st.printer = u.base.clone();
+            merge(&mut st.over.printer);
+        }
+        if st.process == id {
+            st.process = u.base.clone();
+            merge(&mut st.over.process);
+        }
+        for i in 0..st.filaments.len() {
+            if st.filaments[i] == id {
+                st.filaments[i] = u.base.clone();
+                if st.over.filaments.len() <= i {
+                    st.over.filaments.resize(i + 1, Raw::new());
+                }
+                merge(&mut st.over.filaments[i]);
+            }
+        }
+        if let Some(a) = &mut st.aside {
+            Self::unfold(a, u);
+        }
+    }
+    fn preset_delete(&self, p: &Value) -> Result<Value> {
+        let u = self.store_mut().remove(&arg::<String>(p, "id")?)?;
+        let mut st = lock(&self.state);
+        Self::unfold(&mut st, &u);
+        self.project(&st)
+    }
+    /// Reads preset files of SliceNP, Bambu Studio or OrcaSlicer, or a folder of them.
+    fn preset_import(&self, p: &Value) -> Result<Value> {
+        let path: PathBuf = arg(p, "path")?;
+        let overwrite = opt(p, "overwrite")?.unwrap_or(false);
+        let mut files = vec![];
+        user::json_files(&path, 6, &mut files);
+        if files.is_empty() {
+            return Err(bad(format!("No preset files found in {}.", path.display())));
+        }
+        let (mut done, mut skipped, mut notes, mut generic) = (vec![], vec![], vec![], false);
+        // Presets may build on others in the same folder: retry while that helps.
+        while !files.is_empty() {
+            let before = files.len();
+            skipped.clear();
+            // Names still waiting, so that no stand-in replaces a parent that is about to come.
+            let waiting: Vec<String> = if generic { files.iter().filter_map(|f| {
+                let b = std::fs::read(f).ok()?;
+                let m: Raw = serde_json::from_str(String::from_utf8_lossy(&b).trim_start_matches('\u{feff}')).ok()?;
+                Some(m.get("name").and_then(Value::as_str).map_or_else(|| f.file_stem().unwrap_or_default().to_string_lossy().into_owned(), String::from))
+            }).collect() } else { vec![] };
+            files.retain(|f| {
+                let mut one = || -> Result<String> {
+                    let b = std::fs::read(f)?;
+                    let s = String::from_utf8_lossy(&b);
+                    let m: Raw = serde_json::from_str(s.trim_start_matches('\u{feff}')).map_err(|_| bad("not a JSON preset"))?;
+                    if let Some(p) = m.get("inherits").and_then(Value::as_str).filter(|p| waiting.iter().any(|w| w == p)) {
+                        return Err(bad(format!("needs the preset '{p}', which could not be imported")));
+                    }
+                    let u = match serde_json::from_value::<UserPreset>(Value::Object(m.clone())) {
+                        Ok(mut u) if !u.base.starts_with("user/") => {
+                            u.name = user::check_name(&u.name)?;
+                            u
+                        }
+                        _ => {
+                            let stem = f.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                            self.catalog.import(&m, m.get("name").and_then(Value::as_str).unwrap_or(&stem), generic)?
+                        }
+                    };
+                    let id = u.id();
+                    if let Some(parent) = m.get("inherits").and_then(Value::as_str).filter(|p| generic && !p.is_empty() && !u.base.ends_with(&format!("/{p}")) && self.store().get(&format!("user/{}/{p}", u.kind.name())).is_none()) {
+                        notes.push(format!("{}: '{parent}' is not installed, so values it would have set come from {} instead.", u.name, u.base.rsplit('/').next().unwrap_or("")));
+                    }
+                    self.store_mut().put(u, overwrite)?;
+                    Ok(id)
+                };
+                match one() {
+                    Ok(id) => {
+                        done.push(id);
+                        false
+                    }
+                    Err(e) => {
+                        skipped.push(json!({"file": f, "reason": e.to_string()}));
+                        true
+                    }
+                }
+            });
+            if files.len() == before {
+                if generic {
+                    break;
+                }
+                generic = true;
+            } else {
+                // A stand-in may be the parent of the rest.
+                generic = false;
+            }
+        }
+        Ok(json!({"imported": done, "skipped": skipped, "notes": notes}))
+    }
+
     fn save(&self, path: &str) -> Result<Value> {
         let st = lock(&self.state).clone();
+        // During a calibration print, the project is what it interrupted.
+        let st = st.aside.clone().map_or(st, |a| *a);
+        // Included so the project opens the same elsewhere.
+        let used: Vec<UserPreset> = self.store().list().iter().filter(|u| { let id = u.id(); st.printer == id || st.process == id || st.filaments.contains(&id) }).cloned().collect();
         let items: Vec<Value> = st
             .items
             .iter()
@@ -728,7 +906,7 @@ impl Session {
                        "triangles": B64.encode(i.mesh.t.iter().flatten().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()), "paint": B64.encode(&i.mesh.paint), "settings": i.settings, "modifiers": i.mods})
             })
             .collect();
-        let v = json!({"format": "slicenp-project", "version": 1, "printer": st.printer, "process": st.process, "filaments": st.filaments, "overrides": st.over, "changes": st.changes, "loads": st.case, "items": items});
+        let v = json!({"format": "slicenp-project", "version": 1, "printer": st.printer, "process": st.process, "filaments": st.filaments, "overrides": st.over, "changes": st.changes, "loads": st.case, "items": items, "presets": used});
         std::fs::write(path, serde_json::to_vec(&v)?).map_err(|e| bad(format!("Cannot write {path}: {e}")))?;
         Ok(json!({"path": path}))
     }
@@ -739,6 +917,12 @@ impl Session {
         }
         let raw = |v: &Value, k: &str| B64.decode(arg::<String>(v, k)?).map_err(|_| bad("The project file is damaged."));
         let mut st = State { printer: arg(&v, "printer")?, process: arg(&v, "process")?, filaments: arg(&v, "filaments")?, over: arg(&v, "overrides")?, changes: arg(&v, "changes")?, case: opt(&v, "loads")?, next: 1, ..Default::default() };
+        for u in opt::<Vec<UserPreset>>(&v, "presets")?.unwrap_or_default() {
+            // Missing here, or changed since: keep the values the project was made with.
+            if self.store().get(&u.id()) != Some(&u) {
+                Self::unfold(&mut st, &u);
+            }
+        }
         for i in arg::<Vec<Value>>(&v, "items")? {
             let f: Vec<f64> = raw(&i, "vertices")?.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64).collect();
             let t: Vec<u32> = raw(&i, "triangles")?.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
@@ -890,6 +1074,52 @@ fn setup<'a>(mesh: &'a Mesh, job: &'a Job) -> strength::Setup<'a> {
 mod tests {
     use super::*;
     use crate::mesh::shapes;
+    #[test]
+    fn user_presets_survive_and_travel_with_projects() {
+        let dir = std::env::temp_dir().join(format!("slicenp-presets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let open = || Session::with_user(vec![], Some(dir.join("presets")));
+        let s = open();
+        s.call("project.set", json!({"overrides": {"filaments": [{"nozzle_temperature": 233, "filament_colour": "#112233"}], "process": {"wall_loops": 7}}})).unwrap();
+        let q = s.call("preset.save", json!({"kind": "filament", "name": "Shop: PLA/red"})).unwrap();
+        assert_eq!((q["filaments"][0].as_str(), q["resolved"]["filaments"][0]["nozzle_temperature"].as_i64()), (Some("user/filament/Shop: PLA/red"), Some(233)));
+        assert_eq!(q["overrides"]["filaments"][0], json!({"filament_colour": "#112233"}));
+        assert!(s.call("preset.save", json!({"kind": "filament", "name": "shop: pla/RED"})).is_err());
+        s.call("preset.save", json!({"kind": "process", "name": "Tough"})).unwrap();
+        s.call("project.set", json!({"overrides": {"printer": {"np_nozzle_height": 9.0}}})).unwrap();
+        let q = s.call("preset.save", json!({"kind": "printer", "name": "Long nozzle"})).unwrap();
+        assert_eq!(q["filaments"][0], "user/filament/Shop: PLA/red");
+        let f = dir.join("p.slicenp");
+        s.call("project.save", json!({"path": f})).unwrap();
+        // Another start of the program finds them.
+        let t = open();
+        assert!(t.pack_errors.is_empty(), "{:?}", t.pack_errors);
+        assert_eq!(t.call("preset.list", json!({})).unwrap().as_array().unwrap().len(), 3);
+        assert!(t.call("catalog.filaments", json!({"printer": "user/printer/Long nozzle"})).unwrap().as_array().unwrap().iter().any(|x| x["source"] == "Yours"));
+        // A computer without them gets the same values.
+        let q = Session::new(vec![]).call("project.open", json!({"path": f})).unwrap();
+        let r = &q["resolved"];
+        assert_eq!((r["process"]["wall_loops"].as_i64(), r["filaments"][0]["nozzle_temperature"].as_i64(), r["printer"]["np_nozzle_height"].as_f64()), (Some(7), Some(233), Some(9.0)));
+        // Deleting one keeps the project as it was.
+        t.call("project.open", json!({"path": f})).unwrap();
+        let q = t.call("preset.delete", json!({"id": "user/process/Tough"})).unwrap();
+        assert_eq!((q["process"].as_str().unwrap().starts_with("native/"), q["resolved"]["process"]["wall_loops"].as_i64()), (true, Some(7)));
+        // Files of other slicers.
+        let o = dir.join("other");
+        std::fs::create_dir_all(&o).unwrap();
+        std::fs::write(o.join("a.json"), r#"{"filament_settings_id":["Mine"],"name":"Mine PETG","inherits":"","filament_type":["PETG"],"nozzle_temperature":["251"],"filament_vendor":["X"]}"#).unwrap();
+        std::fs::write(o.join("b.json"), "nonsense").unwrap();
+        std::fs::write(o.join("Kid.json"), r#"{"filament_settings_id":["K"],"name":"Kid","inherits":"Mom","nozzle_temperature":["231"]}"#).unwrap();
+        std::fs::write(o.join("Mom.json"), r#"{"filament_settings_id":["M"],"name":"Mom","inherits":"Gone @X","filament_flow_ratio":["0.91"]}"#).unwrap();
+        let r = t.call("preset.import", json!({"path": o})).unwrap();
+        assert_eq!((r["imported"][0].as_str(), r["skipped"].as_array().unwrap().len()), (Some("user/filament/Mine PETG"), 1), "{r}");
+        assert!(r["notes"][0].as_str().unwrap().contains("Gone @X"), "{r}");
+        let kid = t.call("project.set", json!({"filaments": ["user/filament/Kid"], "overrides": {"filaments": [{}]}})).unwrap();
+        assert_eq!((kid["resolved"]["filaments"][0]["filament_flow_ratio"].as_f64(), kid["resolved"]["filaments"][0]["nozzle_temperature"].as_i64()), (Some(0.91), Some(231)));
+        let q = t.call("project.set", json!({"filaments": ["user/filament/Mine PETG"], "overrides": {"filaments": [{}]}})).unwrap();
+        assert_eq!((q["resolved"]["filaments"][0]["nozzle_temperature"].as_i64(), q["resolved"]["filaments"][0]["filament_type"].as_str()), (Some(251), Some("PETG")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     fn with(m: &Mesh) -> Session {
         let s = Session::new(vec![]);
         s.call("model.load", json!({"name": "a.stl", "data": B64.encode(m.to_stl())})).unwrap();

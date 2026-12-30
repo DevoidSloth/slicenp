@@ -42,19 +42,24 @@ PICKS
   sphere:x,y,z,r
 ";
 
-pub fn pack_dirs(extra: Option<&str>) -> Vec<PathBuf> {
-    let mut v = vec![PathBuf::from("packs")];
-    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("packs"))) {
-        v.push(d);
-    }
-    let user = if cfg!(windows) {
+/// Shared with the desktop app.
+fn config_dir() -> Option<PathBuf> {
+    let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else if cfg!(target_os = "macos") {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
     } else {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))
     };
-    v.extend(user.map(|d| d.join("com.slicenp.app").join("packs")));
+    base.map(|d| d.join("com.slicenp.app"))
+}
+
+pub fn pack_dirs(extra: Option<&str>) -> Vec<PathBuf> {
+    let mut v = vec![PathBuf::from("packs")];
+    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("packs"))) {
+        v.push(d);
+    }
+    v.extend(config_dir().map(|d| d.join("packs")));
     v.extend(extra.map(PathBuf::from));
     v
 }
@@ -243,7 +248,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     let a = Args::parse(rest)?;
-    let s = Session::new(pack_dirs(a.get("packs")));
+    let s = Session::with_user(pack_dirs(a.get("packs")), config_dir().map(|d| d.join("presets")));
     s.pack_errors.iter().for_each(|e| eprintln!("Profile pack skipped: {e}"));
     let json_out = a.get("json").is_some();
     let call = |m: &str, p: Value| s.call(m, p).map_err(|e| e.to_string());
