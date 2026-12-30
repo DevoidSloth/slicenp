@@ -6,6 +6,7 @@ import { addFilament, native, openPacks, removeFilament, setFilament, setPrinter
 import { ColorInput, IconButton, Picker, Switch, Tip, type Choice } from "./controls";
 import { LayerShapePicker, SettingsForm } from "./SettingsForm";
 import { ColorsPanel } from "./ColorsPanel";
+import { SavePreset } from "./Presets";
 
 // Each step is a set of values on top of the quality preset. Walls come first: they add the most strength per gram.
 const STRENGTH: { name: string; detail: string; values: Record<string, Value> | null }[] = [
@@ -61,7 +62,8 @@ export function Filaments({ onEdit }: { onEdit?: (slot: number) => void }) {
         <div className="slot" key={i}>
           {project.filaments.length > 1 && <span className="slot-n">{i + 1}</span>}
           <ColorInput label={`Color of filament ${i + 1}`} value={String(project.resolved.filaments[i]?.filament_colour ?? "#888888")} onCommit={(v) => void setValues("filament", i + 1, { filament_colour: v })} />
-          <Picker label={`Filament ${i + 1}`} value={f} choices={choices} onPick={(id) => setFilament(i + 1, id)} />
+          <Picker label={`Filament ${i + 1}`} value={f} choices={choices} onPick={(id) => setFilament(i + 1, id)} footer={<Manage />} />
+          <SavePreset kind="filament" slot={i + 1} />
           {onEdit && (
             <IconButton label={`Edit filament ${i + 1}`} onClick={() => onEdit(i + 1)}>
               <SlidersHorizontal size={14} />
@@ -77,6 +79,12 @@ export function Filaments({ onEdit }: { onEdit?: (slot: number) => void }) {
     </div>
   );
 }
+
+const Manage = () => (
+  <button type="button" className="link" onClick={() => useStore.setState({ managingPresets: true })}>
+    Manage and import presets
+  </button>
+);
 
 /** Only built-in printers are shipped. Says so, and where a pack goes. */
 function PackNote() {
@@ -98,7 +106,7 @@ function PackNote() {
 
 function PrinterPicker({ onEdit }: { onEdit?: () => void }) {
   const { printers, project, packs } = useStore();
-  const choices = useMemo<Choice[]>(() => printers.map((p) => ({ id: p.id, group: p.vendor, name: `${p.vendor === "Generic" ? "" : p.vendor + " "}${p.model}`, detail: `${p.nozzle} mm nozzle`, tag: p.source === "Built-in" ? undefined : p.source })), [printers]);
+  const choices = useMemo<Choice[]>(() => printers.map((p) => ({ id: p.id, group: p.vendor, name: `${["Generic", "Yours"].includes(p.vendor) ? "" : p.vendor + " "}${p.model}`, detail: `${p.nozzle} mm nozzle`, tag: p.source === "Built-in" ? undefined : p.source })), [printers]);
   const now = printers.find((p) => p.id === project.printer);
   return (
     <div className="field">
@@ -107,7 +115,8 @@ function PrinterPicker({ onEdit }: { onEdit?: () => void }) {
         {now && <span className="quiet">{now.nozzle} mm nozzle</span>}
       </div>
       <div className="slot">
-        <Picker label="Printer" value={project.printer} choices={choices} onPick={setPrinter} placeholder="Choose a printer" footer={packs.length ? undefined : <PackNote />} />
+        <Picker label="Printer" value={project.printer} choices={choices} onPick={setPrinter} placeholder="Choose a printer" footer={<><Manage />{!packs.length && <PackNote />}</>} />
+        <SavePreset kind="printer" />
         {onEdit && (
           <IconButton label="Edit printer" onClick={onEdit}>
             <SlidersHorizontal size={14} />
@@ -126,7 +135,8 @@ function ProcessPicker({ onEdit }: { onEdit?: () => void }) {
         <span>Quality</span>
       </div>
       <div className="slot">
-        <Picker label="Quality preset" value={project.process} choices={processes.map((p) => ({ id: p.id, name: p.name, detail: p.note, tag: p.source === "Built-in" ? undefined : p.source }))} onPick={(id) => void setProcess(id)} />
+        <Picker label="Quality preset" value={project.process} choices={processes.map((p) => ({ id: p.id, name: p.name, detail: p.note, tag: p.source === "Built-in" ? undefined : p.source }))} onPick={(id) => void setProcess(id)} footer={<Manage />} />
+        <SavePreset kind="process" />
         {onEdit && (
           <IconButton label="Edit print settings" onClick={onEdit}>
             <SlidersHorizontal size={14} />

@@ -39,6 +39,22 @@ export interface PresetRef {
   note: string;
   default: boolean;
 }
+export interface UserPreset {
+  id: string;
+  kind: Scope;
+  name: string;
+  base: string;
+  values: Values;
+}
+export interface PresetSource {
+  name: string;
+  path: string;
+  files: number;
+}
+export interface ImportReport {
+  imported: string[];
+  skipped: { file: string; reason: string }[];
+}
 export interface PackRef {
   id: string;
   name: string;

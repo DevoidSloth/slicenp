@@ -529,3 +529,14 @@ details summary { cursor: pointer; color: var(--ink-2); }
 .choices span { display: grid; font-weight: 560; }
 .choices small { font-weight: 420; color: var(--ink-2); }
 .triple { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.picker-foot > .link { display: block; margin: 0 0 6px; }
+.save-preset { width: 230px; margin: 0; }
+.presets-dialog { max-height: min(70vh, 620px); overflow-y: auto; margin-right: -10px; padding-right: 10px; }
+.presets-dialog section { display: grid; gap: 7px; }
+.presets-dialog li { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; min-height: 28px; }
+.presets-dialog li > span:first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.presets-dialog li .notice { flex-basis: 100%; align-items: center; margin-bottom: 4px; }
+.presets-dialog li .notice span { flex: 1; }
+.skipped { max-height: 180px; overflow-y: auto; margin-top: 4px; }
+.presets-dialog .skipped li { display: grid; padding: 4px 0; border-top: 1px solid var(--rule); }
+.skipped small { color: var(--ink-2); }

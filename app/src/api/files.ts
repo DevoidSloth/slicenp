@@ -52,6 +52,16 @@ export async function pickExport(name: string, bambu: boolean): Promise<string |
   return p && bambu && /\.3mf$/i.test(p) && !/\.gcode\.3mf$/i.test(p) ? p.replace(/\.3mf$/i, ".gcode.3mf") : p;
 }
 
+export async function pickPresets(folder: boolean): Promise<string | null> {
+  if (!isTauri()) return prompt(`Path of the preset ${folder ? "folder" : "file"} on the machine running the server`);
+  return folder ? open({ directory: true, title: "Import presets from a folder" }) : open({ title: "Import a preset", filters: [{ name: "Preset", extensions: ["json"] }] });
+}
+export async function pickPresetExport(name: string): Promise<string | null> {
+  const file = `${name.replace(/[\\/:*?"<>|]/g, "_")}.json`;
+  if (!isTauri()) return prompt("Export to (path on the machine running the server)", file);
+  return save({ title: "Export preset", defaultPath: file, filters: [{ name: "Preset", extensions: ["json"] }] });
+}
+
 /** A place for the file handed to Bambu Connect. */
 export const bambuTemp = (name: string) => invoke<string>("bambu_temp", { name });
 /** Asks the system to open the file in Bambu Connect. */

@@ -6,7 +6,7 @@ import { Euler, MathUtils, Matrix4, Quaternion, Vector3 } from "three";
 import { rotation } from "./three/rotation";
 import { bambuOpen, bambuTemp, openPacksDir, type Source } from "./api/files";
 import type {
-  CalibrationKind, Change, Defs, Face, LoadCase, Model, Optimized, PackRef, PresetRef, Preview, PrinterRef, Progress, Project, ProjectPatch,
+  CalibrationKind, Change, ImportReport, Defs, Face, LoadCase, Model, Optimized, PackRef, PresetRef, Preview, PrinterRef, Progress, Project, ProjectPatch,
   RawPreview, Scope, StrengthReport, Summary, Sweep, Transform, Value, Values, Vec3, Level, Pick3, Modifier, PrinterHost, Purpose,
 } from "./api/types";
 
@@ -93,6 +93,7 @@ interface State {
   activeModifier: number | null;
   /** How to read the calibration print on the plate. */
   guide: string;
+  managingPresets: boolean;
   brush: number;
   undo: Step[];
   redo: Step[];
@@ -154,6 +155,7 @@ export const useStore = create<State>(() => ({
   paintKind: "color",
   activeModifier: null,
   guide: "",
+  managingPresets: false,
   brush: 3,
   undo: [],
   redo: [],
@@ -727,6 +729,39 @@ export function turnUp(id: ModelId, up: Face) {
   const e = new Euler().setFromRotationMatrix(turn.multiply(rotation(o.transform.rotate)), "ZYX");
   void setTransform(id, { ...o.transform, rotate: [e.x, e.y, e.z].map((v) => +MathUtils.radToDeg(v).toFixed(3)) as Vec3 });
 }
+
+// ---- Presets ----
+
+/** Takes a project whose preset lists have changed. */
+async function relisted(p: Project) {
+  catalogFor = "";
+  set({ printers: await call<PrinterRef[]>("catalog.printers") });
+  await adopt(p);
+}
+export async function savePreset(kind: Scope, name: string, slot: number, overwrite: boolean): Promise<boolean> {
+  let ok = false;
+  await guard(() =>
+    enqueue(async () => {
+      await relisted(await call<Project>("preset.save", { kind, name, slot, overwrite }));
+      toast(`Saved preset ${name}`);
+      ok = true;
+    }),
+  );
+  return ok;
+}
+export const deletePreset = (id: string) => enqueue(async () => relisted(await call<Project>("preset.delete", { id })));
+export const importPresets = (path: string, overwrite: boolean) =>
+  enqueue(async () => {
+    const r = await call<ImportReport>("preset.import", { path, overwrite });
+    await relisted(await call<Project>("project.get"));
+    // A replaced preset may be the one in use.
+    if (overwrite && r.imported.length) touch();
+    return r;
+  });
+export const exportPreset = async (id: string, path: string) => {
+  await call("preset.export", { id, path });
+  toast(`Exported ${path.split(/[\\/]/).pop()}`);
+};
 
 // ---- Projects ----
 

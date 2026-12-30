@@ -188,6 +188,8 @@ const methods: Record<string, (p: any) => unknown> = {
   "catalog.processes": () => catalog.processes,
   "catalog.packs": () => [],
   "settings.defs": () => ({ ...catalog.defs, local: ["enable_support", "wall_loops", "sparse_infill_density", "sparse_infill_pattern", "top_shell_layers", "seam_position", "fuzzy_skin"] }),
+  "preset.list": () => [],
+  "preset.sources": () => [{ name: "OrcaSlicer", path: "C:/Users/me/AppData/Roaming/OrcaSlicer/user", files: 12 }],
   "calibration.end": () => {
     if (project.calibrating) items = aside;
     project.calibrating = false;

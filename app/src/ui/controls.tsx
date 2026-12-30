@@ -299,7 +299,11 @@ export function Picker({ label, value, choices, onPick, placeholder, disabled, f
             })}
             {!found.length && <li className="empty">Nothing matches “{q}”.</li>}
           </ul>
-          {footer && <div className="picker-foot">{footer}</div>}
+          {footer && (
+            <div className="picker-foot" onClick={(e) => (e.target as HTMLElement).closest("button") && close()}>
+              {footer}
+            </div>
+          )}
         </Popover>
       )}
     </>
