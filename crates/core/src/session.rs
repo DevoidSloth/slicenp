@@ -6,6 +6,7 @@ use crate::geom::*;
 use crate::mesh::{self, cross, dot, normalize, sub, Mesh, V3};
 use crate::plan::{self, Change, Job, Object, Progress, Role};
 use crate::profiles::{Catalog, Preset, Raw};
+use crate::region::{self, Modifier, Volume};
 use crate::settings::{Filament, Printer, Process};
 use crate::{strength, threemf, Error, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -37,6 +38,9 @@ struct Item {
     /// Centred on the origin, before the transform.
     mesh: Arc<Mesh>,
     t: Transform,
+    settings: Raw,
+    /// Volumes are relative to the object's plate position, z from the bed.
+    mods: Vec<Modifier>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -131,6 +135,20 @@ fn to_down(d: V3) -> [[f64; 3]; 3] {
     ]
 }
 
+fn moved(m: &Modifier, d: [f64; 2]) -> Modifier {
+    let mut m = m.clone();
+    let add = |c: &mut V3| (c[0], c[1]) = (c[0] + d[0], c[1] + d[1]);
+    match &mut m.volume {
+        Volume::Box { min, max } => {
+            add(min);
+            add(max);
+        }
+        Volume::Cylinder { center, .. } | Volume::Sphere { center, .. } => add(center),
+        Volume::Height { .. } | Volume::Facets { .. } => {}
+    }
+    m
+}
+
 impl Item {
     fn world(&self) -> Mesh {
         let r = rotation(&self.t.rotate);
@@ -142,7 +160,7 @@ impl Item {
         w
     }
     fn json(&self) -> Value {
-        json!({"id": self.id, "name": self.name, "slot": self.slot, "info": self.world().info(), "transform": self.t})
+        json!({"id": self.id, "name": self.name, "slot": self.slot, "info": self.world().info(), "transform": self.t, "settings": self.settings, "modifiers": self.mods})
     }
 }
 
@@ -207,7 +225,7 @@ impl Session {
             printer,
             process,
             filaments,
-            objects: st.items.iter().map(|i| Object { name: i.name.clone(), mesh: i.world(), slot: i.slot }).collect(),
+            objects: st.items.iter().map(|i| Object { name: i.name.clone(), mesh: i.world(), slot: i.slot, settings: i.settings.clone(), mods: i.mods.iter().map(|m| moved(m, i.t.translate)).collect() }).collect(),
             changes: st.changes.clone(),
         })
     }
@@ -255,7 +273,10 @@ impl Session {
             st.over.filaments.truncate(x.len());
             st.filaments = x;
             let n = st.filaments.len() as u8;
-            st.items.iter_mut().for_each(|i| i.slot = i.slot.min(n));
+            st.items.iter_mut().for_each(|i| {
+                i.slot = i.slot.min(n);
+                i.mods.iter_mut().for_each(|m| m.slot = m.slot.map(|s| s.min(n)));
+            });
         }
         if let Some(o) = p.get("overrides") {
             if let Some(x) = opt(o, "printer")? {
@@ -319,6 +340,8 @@ impl Session {
                     slot: p.slot.unwrap_or(1).clamp(1, slots),
                     mesh: Arc::new(m),
                     t: Transform { translate: [c[0] + o[0] - mid.x, c[1] + o[1] - mid.y], ..Default::default() },
+                    settings: Raw::new(),
+                    mods: vec![],
                 });
                 st.next += 1;
             }
@@ -500,7 +523,7 @@ impl Session {
             "catalog.filaments" => Ok(json!(self.catalog.filaments(&arg::<String>(&p, "printer")?))),
             "catalog.processes" => Ok(json!(self.catalog.processes(&arg::<String>(&p, "printer")?))),
             "catalog.packs" => Ok(json!(self.catalog.packs())),
-            "settings.defs" => Ok(json!({"process": Process::defs(), "filament": Filament::defs(), "printer": Printer::defs()})),
+            "settings.defs" => Ok(json!({"local": region::local_keys(), "process": Process::defs(), "filament": Filament::defs(), "printer": Printer::defs()})),
             "project.get" => self.project(&lock(&self.state).clone()),
             "project.set" => self.set(&p),
             "project.save" => self.save(&arg::<String>(&p, "path")?),
@@ -527,6 +550,19 @@ impl Session {
                         return Err(bad("The transform is not valid."));
                     }
                     i.t = t;
+                }
+                if let Some(s) = opt::<Raw>(&p, "settings")? {
+                    region::check(&s, true)?;
+                    i.settings = s;
+                }
+                if let Some(m) = opt::<Vec<Modifier>>(&p, "modifiers")? {
+                    for m in &m {
+                        region::check(&m.settings, false)?;
+                        if m.slot.is_some_and(|s| s == 0 || s as usize > slots) {
+                            return Err(bad(format!("The modifier '{}' uses a filament slot that is not set up.", m.name)));
+                        }
+                    }
+                    i.mods = m;
                 }
                 Ok(i.json())
             }),
@@ -612,7 +648,7 @@ impl Session {
             .iter()
             .map(|i| {
                 json!({"name": i.name, "slot": i.slot, "transform": i.t, "vertices": f32s(i.mesh.v.iter().flatten().copied()),
-                       "triangles": B64.encode(i.mesh.t.iter().flatten().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()), "paint": B64.encode(&i.mesh.paint)})
+                       "triangles": B64.encode(i.mesh.t.iter().flatten().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()), "paint": B64.encode(&i.mesh.paint), "settings": i.settings, "modifiers": i.mods})
             })
             .collect();
         let v = json!({"format": "slicenp-project", "version": 1, "printer": st.printer, "process": st.process, "filaments": st.filaments, "overrides": st.over, "changes": st.changes, "loads": st.case, "items": items});
@@ -633,7 +669,7 @@ impl Session {
             if m.paint.len() != m.t.len() || m.t.iter().flatten().any(|&k| k as usize >= m.v.len()) || m.v.iter().flatten().any(|c| !c.is_finite()) {
                 return Err(bad("The project file is damaged."));
             }
-            st.items.push(Item { id: st.next, name: arg(&i, "name")?, slot: arg(&i, "slot")?, mesh: Arc::new(m), t: arg(&i, "transform")? });
+            st.items.push(Item { id: st.next, name: arg(&i, "name")?, slot: arg(&i, "slot")?, mesh: Arc::new(m), t: arg(&i, "transform")?, settings: opt(&i, "settings")?.unwrap_or_default(), mods: opt(&i, "modifiers")?.unwrap_or_default() });
             st.next += 1;
         }
         let r = self.project(&st)?;

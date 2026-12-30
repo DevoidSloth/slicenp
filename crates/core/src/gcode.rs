@@ -91,6 +91,8 @@ struct Writer<'a> {
     job: &'a Job,
     plan: &'a Plan,
     ps: &'a Process,
+    /// Settings of the path being printed.
+    style: &'a Process,
     mc: &'a Printer,
     cmds: Vec<Cmd>,
     pos: [f64; 3],
@@ -153,7 +155,7 @@ pub fn write(job: &Job, plan: &Plan, pr: &Progress) -> Result<Output> {
     let mut w = Writer {
         job,
         plan,
-        ps,
+        ps, style: ps,
         mc,
         cmds: vec![],
         pos: [bed.min.x, bed.min.y, 10.0],
@@ -325,7 +327,7 @@ impl<'a> Writer<'a> {
         }
     }
     fn accel(&self, r: Role) -> f64 {
-        let p = self.ps;
+        let p = self.style;
         let d = p.default_acceleration;
         let or = |x: f64| if x > 0.0 { x } else { d };
         let a = if r == Role::Travel {
@@ -345,7 +347,7 @@ impl<'a> Writer<'a> {
         a.min(cap.max(1.0))
     }
     fn speed(&self, r: Role) -> f64 {
-        let p = self.ps;
+        let p = self.style;
         let k = p.speed_factor / 100.0;
         if self.layer == 0 {
             return k * match r {
@@ -511,6 +513,7 @@ impl<'a> Writer<'a> {
         if e.pts.len() < 2 {
             return;
         }
+        self.style = &self.plan.styles[e.style].ps;
         let closed = e.closed();
         let over = matches!(e.role, Role::Bridge | Role::OverhangWall);
         for mut pts in self.lift(e, l) {
@@ -532,10 +535,10 @@ impl<'a> Writer<'a> {
             }
             let small = closed && matches!(e.role, Role::OuterWall) && path_len(&e.pts, false) < 2.0 * PI * self.ps.small_perimeter_threshold;
             let fil = self.fil();
-            let ratio = fil.filament_flow_ratio * self.ps.print_flow_ratio / area_of(fil);
+            let ratio = fil.filament_flow_ratio * self.style.print_flow_ratio / area_of(fil);
             let mut base = self.speed(e.role);
             if small && self.layer > 0 {
-                base = base.min(self.ps.small_perimeter_speed);
+                base = base.min(self.style.small_perimeter_speed);
             }
             self.tail.clear();
             self.tail.push(pts[0].p);

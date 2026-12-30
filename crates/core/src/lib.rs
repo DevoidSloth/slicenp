@@ -11,6 +11,7 @@ pub mod mesh;
 pub mod native;
 pub mod plan;
 pub mod profiles;
+pub mod region;
 pub mod render;
 pub mod session;
 pub mod settings;
@@ -18,8 +19,8 @@ pub mod slice;
 pub mod startvars;
 pub mod strength;
 pub mod support;
-pub mod threemf;
 pub mod template;
+pub mod threemf;
 pub mod walls;
 
 #[derive(Debug, thiserror::Error)]
