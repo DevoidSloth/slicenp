@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
-import type { SweepRow } from "../api/types";
-import { trim } from "../format";
+import type { Sweep, SweepRow, Values } from "../api/types";
+import { optionName, trim } from "../format";
+import { setValues, useStore } from "../store";
 
 const [W, H, L, R, T, B] = [308, 190, 30, 10, 12, 30];
 const direction = (a: number) => ({ 0: "right", 90: "back", 180: "left", 270: "front" })[((a % 360) + 360) % 360];
@@ -11,10 +12,41 @@ function niceTop(v: number) {
   return p * [1, 1.5, 2, 3, 4, 5, 8, 10].find((k) => k * p >= v)!;
 }
 
-/** Safety factor against layer tilt, one line per tilt direction. */
-export function SweepChart({ rows, best, onUse }: { rows: SweepRow[]; best: SweepRow | null; onUse: (r: SweepRow) => void }) {
+/** The tilt the toolhead can really print for a requested one. */
+const reach = (r: SweepRow) => (r.printable ? r.angle : Math.sign(r.angle) * Math.min(Math.abs(r.angle), r.limited_angle));
+const naming = (r: SweepRow) => {
+  const a = `${trim(reach(r), 1)}°`;
+  if (r.mode === "tilt") return `${a} tilt towards ${r.azimuth}°`;
+  if (r.mode === "cone") return `${a} cone`;
+  return r.mode === "wave" ? `Waves up to ${a}` : "Flat layers";
+};
+const percent = (r: SweepRow, flat: number) => {
+  const p = Math.round((r.safety_factor / flat - 1) * 100);
+  return p ? `${p > 0 ? "+" : ""}${p}%` : "no change";
+};
+
+function use(r: SweepRow) {
+  const v: Values = { np_mode: r.mode };
+  if (r.mode === "tilt" || r.mode === "cone") v.np_angle = +reach(r).toFixed(2);
+  if (r.mode === "tilt") v.np_azimuth = r.azimuth;
+  if (r.mode === "wave") {
+    // The engine sweeps waves by their steepest slope at the current wavelength.
+    const length = Number(useStore.getState().project.resolved.process.np_wave_length);
+    v.np_wave_amplitude = +((Math.tan((Math.abs(reach(r)) * Math.PI) / 180) * length) / (2 * Math.PI)).toFixed(3);
+  }
+  void setValues("process", 0, v);
+}
+
+/** Safety factor against layer tilt, one line per tilt direction. Other shapes are listed below it. */
+export function SweepChart({ sweep }: { sweep: Sweep }) {
+  const best = sweep.best;
+  const flat = sweep.rows.find((r) => r.mode === "planar") ?? best;
+  const directions = [...new Set(sweep.rows.filter((r) => r.mode === "tilt").map((r) => r.azimuth))];
+  // Flat layers are the shared middle point of every direction.
+  const rows = [...sweep.rows.filter((r) => r.mode === "tilt"), ...directions.map((azimuth) => ({ ...flat, angle: 0, azimuth }))];
+  const others = (["cone", "wave"] as const).flatMap((m) => sweep.rows.filter((r) => r.mode === m).sort((a, b) => b.safety_factor - a.safety_factor).slice(0, 1));
   const [near, setNear] = useState<number | null>(null);
-  const [chosen, setChosen] = useState<SweepRow | null>(best);
+  const [chosen, setChosen] = useState<SweepRow>(best);
   const [table, setTable] = useState(false);
   const svg = useRef<SVGSVGElement>(null);
   const angles = [...new Set(rows.map((r) => r.angle))].sort((a, b) => a - b);
@@ -45,7 +77,7 @@ export function SweepChart({ rows, best, onUse }: { rows: SweepRow[]; best: Swee
           <svg width="12" height="12" aria-hidden="true">
             <circle cx="6" cy="6" r="3.5" className="hollow-key" />
           </svg>
-          Cannot be printed
+          Too steep for the toolhead
         </li>
       </ul>
       {table ? (
@@ -67,7 +99,7 @@ export function SweepChart({ rows, best, onUse }: { rows: SweepRow[]; best: Swee
                     const r = rows.find((q) => q.angle === a && q.azimuth === z);
                     return (
                       <td key={z} data-off={r && !r.printable ? "" : undefined}>
-                        {r ? trim(r.safety_factor, 2) + (r.printable ? "" : " (no)") : ""}
+                        {r ? trim(r.safety_factor, 2) + (r.printable ? "" : ` at ${trim(Math.abs(reach(r)), 1)}°`) : ""}
                       </td>
                     );
                   })}
@@ -82,7 +114,7 @@ export function SweepChart({ rows, best, onUse }: { rows: SweepRow[]; best: Swee
             ref={svg}
             viewBox={`0 0 ${W} ${H}`}
             role="img"
-            aria-label={`Safety factor for layer tilts from ${lo} to ${hi} degrees. ${best ? `Best printable: ${best.angle} degrees towards ${best.azimuth}, safety factor ${trim(best.safety_factor, 2)}.` : ""}`}
+            aria-label={`Safety factor for layer tilts from ${lo} to ${hi} degrees. Best found: ${naming(best)}, ${trim(best.safety_factor, 2)}.`}
             onPointerMove={aim}
             onPointerLeave={() => setNear(null)}
             onClick={(e) => {
@@ -127,7 +159,7 @@ export function SweepChart({ rows, best, onUse }: { rows: SweepRow[]; best: Swee
                 </g>
               );
             })}
-            {chosen && <circle cx={x(chosen.angle)} cy={y(chosen.safety_factor)} r={7.5} className="chosen" />}
+            {(chosen.mode === "tilt" || chosen.mode === "planar") && <circle cx={x(chosen.angle)} cy={y(chosen.safety_factor)} r={7.5} className="chosen" />}
           </svg>
           {near !== null && (
             <div className="sweep-tip" style={{ left: `${(x(near) / W) * 100}%`, transform: `translateX(${x(near) > W / 2 ? "calc(-100% - 10px)" : "10px"})` }}>
@@ -136,29 +168,54 @@ export function SweepChart({ rows, best, onUse }: { rows: SweepRow[]; best: Swee
                 <span key={r.azimuth}>
                   <i style={{ background: color(r.azimuth) }} />
                   {r.azimuth}°<b>{trim(r.safety_factor, 2)}</b>
-                  {!r.printable && <small>{`clears ${trim(r.limited_angle, 1)}°`}</small>}
+                  {!r.printable && <small>at {trim(Math.abs(reach(r)), 1)}°</small>}
                 </span>
               ))}
             </div>
           )}
         </div>
       )}
+      {others.length > 0 && (
+        <table className="mini">
+          <tbody>
+            {[flat, ...others].map((r) => (
+              <tr key={r.mode}>
+                <td>
+                  <button type="button" className="link" onClick={() => setChosen(r)}>
+                    {r === flat ? "Flat layers" : `Best ${optionName(r.mode).toLowerCase()}`}
+                  </button>
+                </td>
+                <td>{trim(r.safety_factor, 2)}</td>
+                <td>{r === flat ? "" : percent(r, flat.safety_factor)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
       <div className="sweep-foot">
-        {chosen && (
-          <p>
-            {chosen === best ? "Best printable tilt: " : ""}
-            {chosen.angle}° towards {chosen.azimuth}°, safety factor {trim(chosen.safety_factor, 2)}
-            {!chosen.printable && `. The toolhead only clears ${trim(chosen.limited_angle, 1)}° here.`}
-          </p>
-        )}
+        <p>
+          <strong>
+            {chosen === best ? "Strongest found: " : ""}
+            {naming(chosen)}
+          </strong>
+          <br />
+          Predicted safety factor {trim(chosen.safety_factor, 2)}
+          {chosen.mode !== "planar" && `, ${percent(chosen, flat.safety_factor)} against flat layers`}
+          {!chosen.verified && ". Estimated, not solved in full"}.
+        </p>
         <span>
-          <button type="button" className="button" disabled={!chosen?.printable} onClick={() => chosen && onUse(chosen)}>
-            Use this tilt
+          <button type="button" className="button" onClick={() => use(chosen)}>
+            Use this shape
           </button>
           <button type="button" className="plain" onClick={() => setTable(!table)}>
             {table ? "Show chart" : "Show table"}
           </button>
         </span>
+        {sweep.notes.map((n) => (
+          <p key={n} className="hint">
+            {n}
+          </p>
+        ))}
       </div>
     </div>
   );

@@ -150,27 +150,41 @@ export interface StrengthReport {
   iterations: number;
   converged: boolean;
   hint: string;
+  warnings: string[];
   cloud: { count: number; positions: string; utilization: string; displacement: string };
 }
 export interface SweepRow {
   angle: number;
   azimuth: number;
   mode: string;
+  /** For shapes that are not printable, this belongs to the reachable angle in `limited_angle`. */
   safety_factor: number;
   printable: boolean;
   limited_angle: number;
+  /** Solved in full rather than estimated from the planar stress field. */
+  verified: boolean;
 }
 export interface Sweep {
   rows: SweepRow[];
-  best: SweepRow | null;
+  best: SweepRow;
+  notes: string[];
 }
-/** The contract leaves `candidates` and `baseline` loosely specified, so the UI reads them defensively. */
+export interface Candidate {
+  label: string;
+  field: Record<string, unknown>;
+  settings: Values;
+  safety_factor: number;
+  mass_g: number;
+  max_slope_deg: number;
+}
 export interface Optimized {
-  baseline: number | { safety_factor: number };
-  candidates: Record<string, unknown>[];
+  baseline: Candidate;
+  candidates: Candidate[];
   best: { field: Record<string, unknown>; settings: Values; safety_factor: number };
   gain: number;
-  notes: string[] | string;
+  /** Safety factor with each side of the part facing up. */
+  orientations: { up: Face; safety_factor: number }[];
+  notes: string[];
 }
 export interface Progress {
   stage: string;

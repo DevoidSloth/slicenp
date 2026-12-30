@@ -70,6 +70,15 @@ function Legend({ range }: { range: Range | null }) {
             </li>
           );
         })}
+        {Object.entries(summary!.time_by_role)
+          .filter(([r]) => !preview!.roles.includes(r))
+          .map(([r, t]) => (
+            <li key={r} className="plain-row">
+              {colorBy === "feature" && <i />}
+              <span>{roleName(r)}</span>
+              <small>{Math.round((t / total) * 100)}%</small>
+            </li>
+          ))}
       </ul>
     </section>
   );

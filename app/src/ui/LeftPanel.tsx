@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Plus, SlidersHorizontal, X } from "lucide-react";
 import type { Scope, Value } from "../api/types";
-import { addFilament, removeFilament, setFilament, setPrinter, setProcess, setValues, slice, useStore } from "../store";
+import { addFilament, removeFilament, setFilament, setPrinter, setProcess, setTab, setValues, slice, useLoadsKnown, useStore } from "../store";
 import { ColorInput, IconButton, Picker, Switch, Tip, type Choice } from "./controls";
 import { LayerShapePicker, SettingsForm } from "./SettingsForm";
 import { ColorsPanel } from "./ColorsPanel";
@@ -119,6 +119,26 @@ function ProcessPicker({ onEdit }: { onEdit?: () => void }) {
   );
 }
 
+/** The engine can only optimize for loads it was given, so the switch leads to the strength view. */
+function AutoStrength() {
+  const on = useStore((s) => !!s.project.resolved.process.np_auto_strength);
+  const known = useLoadsKnown();
+  return (
+    <div className="field">
+      <div className="field inline">
+        <label htmlFor="auto-strength">Optimize for strength</label>
+        <Switch id="auto-strength" checked={on} onChange={(v) => (void setValues("process", 0, { np_auto_strength: v }), v && !known && setTab("strength"))} />
+      </div>
+      <p className="hint">{on ? (known ? "Slicing will search for the shape that best carries your loads." : "Show where the part is held and loaded, then analyze it once.") : "Picks layer shape, walls and infill for loads you set."}</p>
+      {on && !known && (
+        <button type="button" className="button" onClick={() => setTab("strength")}>
+          Set loads
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function SliceButton() {
   const { busy, project, stale, summary, outside } = useStore();
   const bad = project.objects.find((o) => outside[o.id]);
@@ -158,6 +178,7 @@ export function LeftPanel() {
               <span>Layer shape</span>
               <LayerShapePicker />
             </div>
+            <AutoStrength />
             {colors && <ColorsPanel />}
           </div>
         ) : (

@@ -15,11 +15,13 @@ export function LayerRail({ onHover }: { onHover: (z: number | null) => void }) 
   const [h, setH] = useState(400);
   const [over, setOver] = useState<number | null>(null);
   const [edit, setEdit] = useState<{ index: number; anchor: DOMRect } | null>(null);
+  const empty = !project.objects.length;
   useEffect(() => {
+    if (empty) return;
     const o = new ResizeObserver(() => track.current && setH(track.current.clientHeight));
     o.observe(track.current!);
     return () => o.disconnect();
-  }, []);
+  }, [empty]);
   const showing = tab === "preview" && !!preview;
   const lz = preview?.layerZ ?? [];
   const top = showing ? (lz.at(-1) ?? 1) : Math.max(0, ...project.objects.map((o) => o.info.max[2]));
@@ -91,7 +93,7 @@ export function LayerRail({ onHover }: { onHover: (z: number | null) => void }) 
   const [zLo, zHi] = showing ? [layers[0] ? lz[layers[0] - 1] : 0, lz[layers[1]] ?? top] : [0, top];
   const near = over !== null && project.changes.some((c) => Math.abs(y(c.z) - y(over)) < 12);
 
-  if (!project.objects.length) return <div className="rail" ref={track} aria-hidden="true" />;
+  if (empty) return <div className="rail" aria-hidden="true" />;
   return (
     <div className="rail" aria-label="Layers">
       <div className="rail-top">{top.toFixed(1)} mm</div>
