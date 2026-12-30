@@ -11,6 +11,10 @@ edition = "2021"
 opt-level = 3
 lto = "thin"
 
+# Its assertions turn bad diagrams into a caught panic instead of wrong geometry.
+[profile.release.package.boostvoronoi]
+debug-assertions = true
+
 # Slicing and FEA are unusably slow unoptimised, so tests run optimised too.
 [profile.dev]
 opt-level = 2

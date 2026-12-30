@@ -169,7 +169,7 @@ settings!(Process {
     np_wave_length: f64 = 12.0, Advanced, "Wave length", "mm", R(3.0, 100.0), "Crest-to-crest distance.";
     np_poly: String = "", Expert, "Freeform coefficients", "", Any, "Comma-separated polynomial coefficients x, y, x², xy, y², x³, x²y, xy², y³ in mm. Written by the strength optimizer.";
     ["Non-planar" / "Limits"]
-    np_max_angle: f64 = 30.0, Advanced, "Maximum slope", "°", R(1.0, 60.0), "Hard limit on layer slope, on top of the toolhead clearance limit.";
+    np_max_angle: f64 = 20.0, Advanced, "Maximum slope", "°", R(1.0, 60.0), "Hard limit on layer slope, on top of the toolhead clearance limit. Surface quality drops above about 20°.";
     np_base_height: f64 = 0.8, Advanced, "Planar base", "mm", R(0.2, 20.0), "Flat layers printed first for bed adhesion.";
     np_cap_height: f64 = 0.8, Advanced, "Planar cap", "mm", R(0.0, 20.0), "Flat layers at the very top so flat tops stay flat. 0 disables.";
     np_shell_layers: i64 = 4, Advanced, "Curved shell layers", "", R(1.0, 20.0), "Number of curved layers in Top surface mode.";
@@ -215,7 +215,7 @@ settings!(Process {
     ["Strength" / "Walls"]
     wall_loops: i64 = 3, Simple, "Walls", "", R(0.0, 1000.0), "More walls add more strength per gram than more infill for most parts.";
     wall_sequence: String = "inner wall/outer wall", Advanced, "Wall order", "", O(&["inner wall/outer wall", "outer wall/inner wall", "inner-outer-inner wall"]), "Inner first supports overhangs. Outer first improves dimensional accuracy.";
-    brick_layers: bool = false, Advanced, "Brick layers", "", Any, "Offsets alternate inner walls by half a layer so walls interlock like masonry.";
+    brick_layers: bool = false, Advanced, "Brick layers", "", Any, "Offsets alternate inner walls by half a layer so walls interlock like masonry. Experimental: published tests range from a 14% gain to a loss.";
     alternate_extra_wall: bool = false, Advanced, "Alternate extra wall", "", Any, "Adds one wall on every other layer to wedge infill between walls.";
     only_one_wall_top: bool = false, Advanced, "One wall on top surfaces", "", Any, "";
     ["Strength" / "Shells"]
@@ -251,7 +251,7 @@ settings!(Process {
     support_speed: f64 = 120.0, Advanced, "Support", "mm/s", R(1.0, 1000.0), "";
     support_interface_speed: f64 = 80.0, Expert, "Support interface", "mm/s", R(1.0, 1000.0), "";
     travel_speed: f64 = 300.0, Advanced, "Travel", "mm/s", R(1.0, 1500.0), "";
-    np_speed: f64 = 80.0, Advanced, "Curved layers", "mm/s", R(1.0, 1000.0), "Upper limit on sloped moves. The Z axis limit is enforced separately.";
+    np_speed: f64 = 50.0, Advanced, "Curved layers", "mm/s", R(1.0, 1000.0), "Upper limit on sloped moves. The Z axis limit is enforced separately.";
     ["Speed" / "Overhangs"]
     enable_overhang_speed: bool = true, Advanced, "Slow down for overhangs", "", Any, "";
     overhang_2_4_speed: f64 = 50.0, Expert, "Overhang 25-50%", "mm/s", R(0.0, 1000.0), "0 = no slowdown.";
@@ -316,7 +316,7 @@ settings!(Process {
     fuzzy_skin: String = "none", Advanced, "Fuzzy skin", "", O(&["none", "external", "all", "allwalls"]), "";
     fuzzy_skin_thickness: f64 = 0.3, Expert, "Fuzzy thickness", "mm", R(0.0, 2.0), "";
     fuzzy_skin_point_distance: f64 = 0.8, Expert, "Fuzzy point distance", "mm", R(0.1, 5.0), "";
-    reduce_crossing_wall: bool = true, Expert, "Avoid crossing walls", "", Any, "Routes travel moves inside the part where possible.";
+    reduce_infill_retraction: bool = true, Expert, "Skip retraction inside the part", "", Any, "Travel moves that never leave the part do not retract. Saves time; may ooze into infill.";
     gcode_comments: bool = false, Expert, "Verbose G-code", "", Any, "";
 });
 
