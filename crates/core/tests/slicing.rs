@@ -284,3 +284,29 @@ fn painted_supports_and_seams_are_followed() {
     }
     assert!(seams >= 29);
 }
+
+/// Reads the G-code text: from the end of the start code on, every stated XY must be on
+/// the usable bed, and the first move must not be sideways.
+#[test]
+fn the_head_never_visits_assumed_positions() {
+    for printer in [P1S, VORON, "native/Creality/Ender-3 0.4"] {
+        let mut j = job(printer, shapes::cuboid(20., 20., 3.), &[("color_change_mode", json!("manual"))]);
+        j.changes = vec![Change { z: 1.5, slot: Some(2), ..Default::default() }];
+        let o = run(&j);
+        let bed = plan::bed_region(&j.printer.settings);
+        let body = o.gcode.split("; MACHINE_START_GCODE_END").nth(1).unwrap().split("; MACHINE_END_GCODE_START").next().unwrap();
+        let mut raised = false;
+        let park = [j.printer.settings.bed_origin_x + 5.0, j.printer.settings.bed_origin_y + 5.0];
+        for l in body.lines().filter(|l| l.starts_with("G0") || l.starts_with("G1")) {
+            let v = |c: char| l.split_whitespace().find_map(|w| w.strip_prefix(c).and_then(|x| x.parse::<f64>().ok()));
+            raised |= v('Z').is_some() && v('X').is_none() && v('Y').is_none();
+            if v('X').is_some() || v('Y').is_some() {
+                assert!(raised, "{printer}: sideways before lifting: {l}");
+            }
+            if let (Some(x), Some(y)) = (v('X'), v('Y')) {
+                let p = slicenp_core::geom::p2(x, y);
+                assert!(slicenp_core::geom::contains(&bed, p) || [x, y] == park, "{printer}: {l}");
+            }
+        }
+    }
+}

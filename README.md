@@ -31,7 +31,7 @@ Extrusion follows the local layer thickness, so the deposited volume matches the
 **Everything else a slicer needs**
 
 - Printers: about 80 built-in profiles, plus an optional pack with about 1,250 (see below)
-- About 65 materials, from PLA to PEEK, including flexibles, composites and support materials
+- About 75 materials, from PLA to PEEK, including flexibles, composites and support materials
 - 22 infill patterns, tree and normal supports, brims, rafts, ironing, fuzzy skin, vase mode, scarf seams
 - Settings per object, by height and in regions; painted colors, supports and seams
 - Multi-material with AMS, MMU or tool changers, prime tower, and **manual color changes** on any printer:
@@ -92,8 +92,7 @@ Profiles converted from OrcaSlicer are **not part of this repository**. They are
 they are kept as a separate file that the app loads if it is there. Everything works without it.
 
 ```sh
-node scripts/fetch-orca-profiles.mjs          # downloads the profiles
-slicenp packs build --from <profiles folder> --name "OrcaSlicer profiles" --license AGPL-3.0 --out packs/orca.npack
+node scripts/fetch-orca-profiles.mjs     # downloads the profiles and writes packs/orca.npack
 ```
 
 If you distribute the pack, the AGPL applies to it. Delete the file to remove it.

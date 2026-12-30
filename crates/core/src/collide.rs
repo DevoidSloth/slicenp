@@ -115,13 +115,19 @@ pub struct Collision {
     pub layer: u32,
 }
 
+const CELL: f64 = 0.25;
+
+/// Overlap that is not a collision. The flat tip always brushes the uphill neighbour on a
+/// slope. Allow that, plus the grid's own error, so only contact with the cone, body or
+/// head is reported.
+pub fn tolerance(tool: &ToolShape, layer_h: f64, slope_deg: f64) -> f64 {
+    layer_h * 0.75 + (tool.tip_radius + CELL + 0.1) * slope_deg.to_radians().tan() + 0.02
+}
+
 /// Replays every move. Returns the worst collision of each affected area, deepest first.
 pub fn verify(cmds: &[Cmd], start: [f64; 3], b: BBox2, tool: &ToolShape, layer_h: f64, slope_deg: f64) -> Vec<Collision> {
-    const CELL: f64 = 0.25;
     let mut m = HMap::new(b, CELL);
-    // The flat tip always brushes the uphill neighbour on a slope. Allow that, plus
-    // the grid's own error, so only contact with the cone, body or head is reported.
-    let slack = layer_h * 0.75 + (tool.tip_radius + CELL + 0.1) * slope_deg.to_radians().tan() + 0.02;
+    let slack = tolerance(tool, layer_h, slope_deg);
     let mut pos = start;
     let mut found: std::collections::HashMap<(i64, i64, i64), Collision> = Default::default();
     for c in cmds {
