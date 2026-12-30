@@ -11,7 +11,7 @@ const isLong = (d: Def) => d.key.endsWith("gcode") && d.kind === "string";
 /** Integer settings that name a filament slot, where 0 means the part's own. */
 const isSlot = (d: Def) => d.kind === "int" && /_filament$/.test(d.key);
 
-function Control({ d, value, id, set }: { d: Def; value: Value; id: string; set: (v: Value) => void }) {
+export function Control({ d, value, id, set }: { d: Def; value: Value; id: string; set: (v: Value) => void }) {
   const filaments = useStore((s) => s.project.resolved.filaments);
   if (d.kind === "bool") return <Switch id={id} checked={!!value} onChange={set} />;
   if (d.kind === "enum")

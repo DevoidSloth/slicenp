@@ -4,10 +4,10 @@ import { bytes, f32, u32 } from "./api/b64";
 import { isTauri } from "@tauri-apps/api/core";
 import { Euler, MathUtils, Matrix4, Quaternion, Vector3 } from "three";
 import { rotation } from "./three/rotation";
-import type { Source } from "./api/files";
+import { bambuOpen, bambuTemp, type Source } from "./api/files";
 import type {
-  Change, Defs, Face, LoadCase, Model, Optimized, PackRef, PresetRef, Preview, PrinterRef, Progress, Project, ProjectPatch,
-  RawPreview, Scope, StrengthReport, Summary, Sweep, Transform, Value, Values, Vec3, Level, Pick3,
+  CalibrationKind, Change, Defs, Face, LoadCase, Model, Optimized, PackRef, PresetRef, Preview, PrinterRef, Progress, Project, ProjectPatch,
+  RawPreview, Scope, StrengthReport, Summary, Sweep, Transform, Value, Values, Vec3, Level, Pick3, Modifier, PrinterHost, Purpose,
 } from "./api/types";
 
 export type Tab = "prepare" | "preview" | "strength";
@@ -47,8 +47,19 @@ export interface Toast {
   kind: "error" | "info";
   text: string;
 }
+type ObjectPatch = Partial<Pick<Model, "settings" | "modifiers">>;
+export type PaintKind = "color" | "support" | "seam";
+/** What each kind of modifier does, and its color in the list and on the part. */
+export const PURPOSES: Record<Purpose, { name: string; color: string }> = {
+  settings: { name: "Change settings", color: "#8b7fd6" },
+  support_enforcer: { name: "Force supports", color: "#2f9e8f" },
+  support_blocker: { name: "Block supports", color: "#d1495b" },
+  seam_enforcer: { name: "Seam here", color: "#2f9e8f" },
+  seam_blocker: { name: "Avoid seam", color: "#d1495b" },
+};
 type Step =
   | { kind: "transform"; before: [ModelId, Transform][]; after: [ModelId, Transform][] }
+  | { kind: "object"; id: ModelId; before: ObjectPatch; after: ObjectPatch }
   | { kind: "paint"; id: ModelId; before: [number, number[]][]; after: [number, number[]][] };
 
 export const SLOT_COLORS = ["#2AA7DE", "#E8663C", "#F2F0E8", "#3B3F46", "#7DB548", "#E3B341", "#B0457B", "#5B6FC4"];
@@ -76,7 +87,12 @@ interface State {
   meshes: Record<ModelId, MeshData>;
   selected: ModelId | null;
   tool: Tool;
+  /** Filament slot to paint. For supports and seams: 1 adds, 2 blocks. 0 erases. */
   paintSlot: number;
+  paintKind: PaintKind;
+  activeModifier: number | null;
+  /** How to read the calibration print on the plate. */
+  guide: string;
   brush: number;
   undo: Step[];
   redo: Step[];
@@ -125,7 +141,7 @@ export const useStore = create<State>(() => ({
   mode: saved("mode", LEVELS, "simple"),
   theme: saved("theme", ["system", "light", "dark"], "system"),
   tab: "prepare",
-  defs: { process: [], filament: [], printer: [] },
+  defs: { local: [], process: [], filament: [], printer: [] },
   printers: [],
   filaments: [],
   processes: [],
@@ -135,6 +151,9 @@ export const useStore = create<State>(() => ({
   selected: null,
   tool: "select",
   paintSlot: 1,
+  paintKind: "color",
+  activeModifier: null,
+  guide: "",
   brush: 3,
   undo: [],
   redo: [],
@@ -197,7 +216,7 @@ export function setTab(tab: Tab) {
   set({ tab, picking: null });
 }
 export const setTool = (tool: Tool) => set({ tool });
-export const select = (id: ModelId | null) => set({ selected: id });
+export const select = (id: ModelId | null) => set((s) => ({ selected: id, activeModifier: id === s.selected ? s.activeModifier : null }));
 
 export async function start() {
   set({ boot: "loading", bootError: "" });
@@ -469,6 +488,46 @@ export const arrange = () => guard(() => enqueue(() => recorded(async () => void
 export const orient = (id: ModelId, triangle?: number) =>
   guard(() => enqueue(() => recorded(async () => void (await call("model.orient", triangle === undefined ? { id } : { id, triangle }), await refresh()))));
 
+async function applyObject(id: ModelId, p: ObjectPatch) {
+  const o = await call<Model>("model.update", { id, ...p });
+  set((s) => ({ project: { ...s.project, objects: s.project.objects.map((x) => (x.id === id ? o : x)) } }));
+  touch();
+}
+/** Settings and modifiers of one object. */
+export const setObject = (id: ModelId, p: ObjectPatch) => {
+  const swap = (v: ObjectPatch) => set((s) => ({ project: { ...s.project, objects: s.project.objects.map((x) => (x.id === id ? { ...x, ...v } : x)) } }));
+  const o = get().project.objects.find((x) => x.id === id);
+  if (!o) return Promise.resolve();
+  const before = Object.fromEntries(Object.keys(p).map((k) => [k, o[k as keyof ObjectPatch]])) as ObjectPatch;
+  swap(p);
+  return guard(async () => {
+    try {
+      await enqueue(() => applyObject(id, p));
+      record({ kind: "object", id, before, after: p });
+    } catch (e) {
+      swap(before);
+      throw e;
+    }
+  });
+};
+export const facetsOf = (o: Model, purpose: Purpose) => {
+  const m = o.modifiers.find((x) => x.purpose === purpose && "facets" in x.volume);
+  return m && "facets" in m.volume ? m.volume.facets.triangles : [];
+};
+/** Supports and seams are painted into one modifier each for adding and blocking. */
+export function paintPurpose(id: ModelId, triangles: number[], kind: "support" | "seam", mode: number) {
+  const o = get().project.objects.find((x) => x.id === id);
+  if (!o || !triangles.length) return;
+  const hit = new Set(triangles);
+  const both: Purpose[] = [`${kind}_enforcer`, `${kind}_blocker`];
+  const made = both.flatMap((purpose, i): Modifier[] => {
+    const next = [...facetsOf(o, purpose).filter((t) => !hit.has(t)), ...(mode === i + 1 ? triangles : [])];
+    return next.length ? [{ name: `Painted: ${PURPOSES[purpose].name.toLowerCase()}`, purpose, volume: { facets: { triangles: next } }, settings: {} }] : [];
+  });
+  set({ activeModifier: null });
+  void setObject(id, { modifiers: [...o.modifiers.filter((m) => !(both.includes(m.purpose) && "facets" in m.volume)), ...made] });
+}
+
 /** Sends one brush stroke. `strokes` lists triangles by the slot they had before. */
 export const paint = (id: ModelId, triangles: number[], slot: number) =>
   guard(async () => {
@@ -496,6 +555,10 @@ async function replay(from: "undo" | "redo") {
   await guard(() =>
     enqueue(async () => {
       const side = from === "undo" ? step.before : step.after;
+      if (step.kind === "object") {
+        if (get().project.objects.some((o) => o.id === step.id)) await applyObject(step.id, side as ObjectPatch);
+        return;
+      }
       if (step.kind === "paint") return applyPaint(step.id, side as [number, number[]][]);
       const alive = new Set(get().project.objects.map((o) => o.id));
       const [was, now] = [from === "undo" ? step.after : step.before, side as [ModelId, Transform][]].map((l) => l.find(([id]) => id === get().target)?.[1]);
@@ -563,11 +626,41 @@ export const slice = () =>
     while (last > 0 && preview.roles[preview.role[last]] === "travel") last--;
     set({ summary, preview, stale: false, layers: [0, preview.layer[last] ?? 0], move: Infinity, tab: "preview" });
   });
-export const exportTo = (path: string) =>
+export const exportTo = (path: string, thumbnail?: string) =>
   guard(async () => {
-    const r = await call<{ path: string; bytes: number }>("slice.export", { path });
+    const r = await call<{ path: string; bytes: number }>("slice.export", { path, thumbnail });
     toast(`Exported ${r.path}`);
   });
+
+export const openInBambuConnect = (name: string, thumbnail?: string) =>
+  guard(async () => {
+    const path = await bambuTemp(name);
+    await call("slice.export", { path, thumbnail });
+    await bambuOpen(path, name);
+  });
+
+// Printer addresses and keys belong to this computer, so they stay out of the project.
+const hosts = (): Record<string, PrinterHost> => {
+  try {
+    return JSON.parse(localStorage.getItem("slicenp.hosts") ?? "{}");
+  } catch {
+    return {};
+  }
+};
+export const loadHost = (printer: string): PrinterHost | undefined => hosts()[printer];
+export const saveHost = (printer: string, h: PrinterHost) => keep("hosts", JSON.stringify({ ...hosts(), [printer]: h }));
+
+export async function calibrate(p: { kind: CalibrationKind; from?: number; to?: number; step?: number }): Promise<boolean> {
+  let ok = false;
+  await guard(() =>
+    enqueue(async () => {
+      const { guide } = await call<Project & { guide: string }>("calibration.create", p);
+      await replaced(guide);
+      ok = true;
+    }),
+  );
+  return ok;
+}
 
 // ---- Strength ----
 
@@ -627,12 +720,16 @@ export function turnUp(id: ModelId, up: Face) {
 
 // ---- Projects ----
 
+/** Everything on the plate was exchanged for something else. */
+async function replaced(guide = "") {
+  set({ guide, meshes: {}, summary: null, preview: null, stale: false, undo: [], redo: [], selected: null, activeModifier: null, fixtures: [], loads: [], solved: null, target: null, tab: "prepare" });
+  forgetStrength();
+  await adopt(await call<Project>("project.get"));
+}
 export const openProject = (path: string) =>
   guard(async () => {
     await call("project.open", { path });
-    set({ meshes: {}, summary: null, preview: null, stale: false, undo: [], redo: [], selected: null, fixtures: [], loads: [], target: null, tab: "prepare" });
-    forgetStrength();
-    await adopt(await call<Project>("project.get"));
+    await replaced();
     toast(`Opened ${path.split(/[\\/]/).pop()}`);
   });
 export const saveProject = (path: string) =>

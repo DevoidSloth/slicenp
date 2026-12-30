@@ -21,7 +21,7 @@ const catalog = raw as unknown as {
 const query = new URLSearchParams(location.search);
 const GENERIC = "native/Generic/Marlin 220 0.4";
 const X1 = "native/Bambu Lab/X1 Carbon 0.4";
-const defaults = (k: keyof Defs): Values => Object.fromEntries(catalog.defs[k].map((d) => [d.key, d.default]));
+const defaults = (k: "process" | "filament" | "printer"): Values => Object.fromEntries(catalog.defs[k].map((d) => [d.key, d.default]));
 
 interface Item {
   model: Model;
@@ -96,7 +96,7 @@ function measure(it: Item) {
 }
 function add(name: string, part: Part, local: Float32Array, translate: [number, number], slot = 1): Item {
   const it: Item = {
-    model: { id: nextId++, name, slot, info: null as never, transform: { translate, rotate: [0, 0, 0], scale: [1, 1, 1] } },
+    model: { id: nextId++, name, slot, info: null as never, transform: { translate, rotate: [0, 0, 0], scale: [1, 1, 1] }, settings: {}, modifiers: [] },
     part,
     local,
     paint: new Uint8Array(local.length / 9),
@@ -185,7 +185,14 @@ const methods: Record<string, (p: any) => unknown> = {
   "catalog.filaments": () => catalog.filaments,
   "catalog.processes": () => catalog.processes,
   "catalog.packs": () => [],
-  "settings.defs": () => catalog.defs,
+  "settings.defs": () => ({ ...catalog.defs, local: ["enable_support", "wall_loops", "sparse_infill_density", "sparse_infill_pattern", "top_shell_layers", "seam_position", "fuzzy_skin"] }),
+  "calibration.create": () => {
+    items = [];
+    add("Temperature tower", knob, meshOf(knob), [128, 128]);
+    return { ...snapshot(), guide: "Each section is 5 °C cooler than the one below, starting at 230 °C. Use the temperature of the cleanest section." };
+  },
+  "printer.test": () => ({ ok: true, info: "Klipper is ready." }),
+  "printer.send": async () => (await wait(600), { ok: true, name: "arm.gcode" }),
   "project.get": snapshot,
   "project.set": (p) => {
     if (p.printer && p.printer !== project.printer) {
@@ -215,6 +222,8 @@ const methods: Record<string, (p: any) => unknown> = {
     const it = item(p.id);
     if (p.name) it.model.name = p.name;
     if (p.slot) it.model.slot = p.slot;
+    if (p.settings) it.model.settings = structuredClone(p.settings);
+    if (p.modifiers) it.model.modifiers = structuredClone(p.modifiers);
     if (p.transform) it.model.transform = structuredClone(p.transform as Transform);
     measure(it);
     result = null;

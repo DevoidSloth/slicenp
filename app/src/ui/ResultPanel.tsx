@@ -1,8 +1,10 @@
+import { useState } from "react";
 import { Crosshair, Eye, EyeOff, TriangleAlert } from "lucide-react";
 import type { Vec3 } from "../api/types";
 import { pickExport } from "../api/files";
 import { duration, plural, roleName, trim } from "../format";
-import { exportTo, setTab, slotColor, useStore, type ColorBy } from "../store";
+import { exportTo, setTab, slotColor, useStore, type ColorBy, native, openInBambuConnect } from "../store";
+import { SendDialog } from "./SendDialog";
 import { featureColor, RAMP_CSS } from "../three/colors";
 import type { Range } from "../three/Beads";
 import { Swatch, Tip } from "./controls";
@@ -84,8 +86,9 @@ function Legend({ range }: { range: Range | null }) {
   );
 }
 
-export function ResultPanel({ range, onLook }: { range: Range | null; onLook: (p: Vec3) => void }) {
+export function ResultPanel({ range, onLook, thumbnail }: { range: Range | null; onLook: (p: Vec3) => void; thumbnail: () => string | undefined }) {
   const { summary: s, preview, stale, project, busy } = useStore();
+  const [sending, setSending] = useState(false);
   if (!s || !preview)
     return (
       <aside className="right" aria-label="Slicing result">
@@ -101,10 +104,10 @@ export function ResultPanel({ range, onLook }: { range: Range | null; onLook: (p
   const bambu = project.resolved.printer.gcode_flavor === "bambu";
   const curved = s.field.mode !== "planar";
   const blocked = busy ? "Wait for the current job to finish." : stale ? "Settings changed since this slice. Slice again to export." : !s.can_export ? (s.collisions.length ? "The toolhead would hit the part. Fix the collisions first." : (s.warnings[0] ?? "This result cannot be printed.")) : "";
+  const name = (project.objects[0]?.name ?? "plate").replace(/\.(stl|obj|3mf)$/i, "");
   const save = async () => {
-    const name = (project.objects[0]?.name ?? "plate").replace(/\.(stl|obj|3mf)$/i, "");
     const path = await pickExport(name, bambu);
-    if (path) await exportTo(path);
+    if (path) await exportTo(path, thumbnail());
   };
   return (
     <aside className="right" aria-label="Slicing result">
@@ -199,7 +202,19 @@ export function ResultPanel({ range, onLook }: { range: Range | null; onLook: (p
             Export {bambu ? "print file" : "G-code"}
           </button>
         </Tip>
+        {bambu ? (
+          <Tip text={blocked || (native ? "Bambu Connect sends the file to the printer" : "Available in the desktop app")}>
+            <button type="button" className="button" disabled={!!blocked || !native} onClick={() => void openInBambuConnect(name, thumbnail())}>
+              Open in Bambu Connect
+            </button>
+          </Tip>
+        ) : (
+          <button type="button" className="button" disabled={!!blocked} onClick={() => setSending(true)}>
+            Send to printer
+          </button>
+        )}
         {blocked && <p className="hint">{blocked}</p>}
+        {sending && <SendDialog onClose={() => setSending(false)} thumbnail={thumbnail} />}
       </div>
     </aside>
   );

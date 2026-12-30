@@ -491,3 +491,36 @@ details summary { cursor: pointer; color: var(--ink-2); }
 
 * { scrollbar-width: thin; scrollbar-color: var(--edge) transparent; }
 @media (prefers-reduced-motion: reduce) { *, ::before, ::after { transition: none !important; animation: none !important; } }
+
+/* ---- Objects, dialogs ---- */
+.legend .plain-row { min-height: 25px; }
+.legend .plain-row span { flex: 1; }
+.local { display: grid; gap: 2px; }
+.local .picker { margin-top: 4px; }
+.shapes-add { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 6px; }
+.modifiers { display: grid; gap: 2px; }
+.modifiers li[data-open] { border-bottom: 1px solid var(--rule); padding-bottom: 10px; }
+.modifier-head { display: flex; align-items: center; gap: 7px; min-height: 30px; }
+.modifier-head > i, .paint-choice i { width: 11px; height: 11px; border-radius: 3px; flex: none; }
+.modifier-head > button { flex: 1; min-width: 0; text-align: left; display: grid; line-height: 1.25; padding: 3px 4px; margin-left: -4px; border-radius: var(--r1); }
+.modifier-head > button:hover { background: var(--press); }
+.modifier-head > button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.modifier-head svg { color: var(--ink-3); flex: none; }
+.modifier { display: grid; gap: 6px; padding: 4px 0 0 18px; }
+.coords { display: grid; grid-template-columns: 46px repeat(3, minmax(0, 1fr)); gap: 4px; align-items: center; color: var(--ink-2); }
+.coords[data-one] { grid-template-columns: 46px 1fr; }
+.paint-choice { display: inline-flex; align-items: center; gap: 5px; }
+.guide { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); width: min(460px, 60%); display: flex; gap: 8px; align-items: flex-start; background: var(--casting); border-radius: var(--r3); box-shadow: var(--float); padding: 9px 11px; line-height: 1.45; }
+.guide span { flex: 1; white-space: pre-line; }
+.guide button { color: var(--ink-3); }
+.form { display: grid; gap: 11px; margin-top: 10px; }
+.form-foot { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.form-foot .button { min-height: 32px; }
+.choices { display: grid; gap: 1px; }
+.choices label { display: flex; gap: 9px; align-items: flex-start; padding: 6px 8px; margin: 0 -8px; border-radius: var(--r2); }
+.choices label:hover { background: var(--press); }
+.choices label:has(input:checked) { background: var(--press); }
+.choices input { margin: 3px 0 0; accent-color: var(--ink); }
+.choices span { display: grid; font-weight: 560; }
+.choices small { font-weight: 420; color: var(--ink-2); }
+.triple { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }

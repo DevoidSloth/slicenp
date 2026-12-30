@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { ArrowDownToLine, Brush, CopyPlus, Expand, Move, MousePointer2, RotateCw, Scaling, Trash2, TriangleAlert, WandSparkles } from "lucide-react";
+import { ArrowDownToLine, Brush, CopyPlus, Expand, Move, MousePointer2, RotateCw, Scaling, Trash2, TriangleAlert, WandSparkles, X } from "lucide-react";
 import type { Model, Transform, Vec3 } from "../api/types";
 import { pickModels } from "../api/files";
 import { trim } from "../format";
-import { cancel, duplicate, loadModels, orient, remove, setTool, setTransform, slotColor, useStore, type Tool } from "../store";
+import { cancel, duplicate, loadModels, orient, remove, setTool, setTransform, slotColor, useStore, PURPOSES, type Tool } from "../store";
 import { Viewport } from "../three/Viewport";
 import type { Range } from "../three/Beads";
-import { IconButton, NumberInput, Swatch } from "./controls";
+import { IconButton, NumberInput, Segmented, Swatch } from "./controls";
 import { SlotSelect } from "./PlatePanel";
 
 const TOOLS: [Tool, string, string, typeof Move][] = [
@@ -15,7 +15,7 @@ const TOOLS: [Tool, string, string, typeof Move][] = [
   ["rotate", "Rotate", "R", RotateCw],
   ["scale", "Scale", "S", Scaling],
   ["face", "Lay a face on the plate", "F", ArrowDownToLine],
-  ["paint", "Paint colors", "P", Brush],
+  ["paint", "Paint colors, supports and seams", "P", Brush],
 ];
 
 function Vector({ value, unit, onCommit, step, labels = ["X", "Y", "Z"], min }: { value: number[]; unit: string; onCommit: (v: number[]) => void; step?: number; labels?: string[]; min?: number }) {
@@ -42,15 +42,37 @@ function Cube({ face }: { face: "top" | "front" }) {
 }
 
 function ToolPanel({ o }: { o: Model | undefined }) {
-  const { tool, brush, paintSlot, project, mode, outside } = useStore();
+  const { tool, brush, paintSlot, paintKind, project, mode, outside } = useStore();
   const [uniform, setUniform] = useState(true);
   if (tool === "paint") {
     const n = project.filaments.length;
     return (
       <div className="tool-panel">
-        <strong>Paint colors</strong>
-        <div className="change-slots" role="group" aria-label="Color to paint">
-          {project.filaments.map((_, i) => (
+        {mode === "simple" ? (
+          <strong>Paint colors</strong>
+        ) : (
+          <Segmented
+            label="What to paint"
+            value={paintKind}
+            options={[
+              { value: "color", label: "Color" },
+              { value: "support", label: "Support" },
+              { value: "seam", label: "Seam" },
+            ]}
+            onChange={(k) => useStore.setState({ paintKind: k, paintSlot: 1 })}
+          />
+        )}
+        <div className="change-slots" role="group" aria-label={paintKind === "color" ? "Color to paint" : "Brush"}>
+          {paintKind !== "color" &&
+            ([1, 2] as const).map((v) => (
+              <button key={v} type="button" aria-pressed={paintSlot === v} onClick={() => useStore.setState({ paintSlot: v })}>
+                <span className="paint-choice">
+                  <i style={{ background: PURPOSES[v === 1 ? "support_enforcer" : "support_blocker"].color }} />
+                  {paintKind === "support" ? (v === 1 ? "Force" : "Block") : v === 1 ? "Here" : "Avoid"}
+                </span>
+              </button>
+            ))}
+          {paintKind === "color" && project.filaments.map((_, i) => (
             <button key={i} type="button" aria-pressed={paintSlot === i + 1} aria-label={`Paint with filament ${i + 1}`} onClick={() => useStore.setState({ paintSlot: i + 1 })}>
               <Swatch color={slotColor(i + 1)} n={i + 1} />
             </button>
@@ -64,7 +86,7 @@ function ToolPanel({ o }: { o: Model | undefined }) {
           <input type="range" min={0.5} max={20} step={0.5} value={brush} onChange={(e) => useStore.setState({ brush: +e.target.value })} />
           <output>{brush} mm</output>
         </label>
-        <p className="hint">{n < 2 ? "Add a second filament to paint with." : "Drag over a part. Hold Shift to erase."}</p>
+        <p className="hint">{paintKind === "color" && n < 2 ? "Add a second filament to paint with." : "Drag over a part. Hold Shift to erase."}</p>
       </div>
     );
   }
@@ -196,7 +218,7 @@ function BusyBar() {
 
 export function PlateView({ view, onRange, dropping }: { view: RefObject<Viewport | null>; onRange: (r: Range | null) => void; dropping: boolean }) {
   const host = useRef<HTMLDivElement>(null);
-  const { tab, tool, project, selected, busy, picking, transport, report, fixtures, loads } = useStore();
+  const { tab, tool, project, selected, busy, picking, transport, report, fixtures, loads, guide } = useStore();
   const [failed, setFailed] = useState("");
   useEffect(() => {
     try {
@@ -257,6 +279,14 @@ export function PlateView({ view, onRange, dropping }: { view: RefObject<Viewpor
           <p>STL, OBJ or 3MF</p>
           <button type="button" className="button" onClick={async () => void loadModels(await pickModels())}>
             Open model
+          </button>
+        </div>
+      )}
+      {guide && tab !== "strength" && !none && (
+        <div className="guide" role="note">
+          <span>{guide}</span>
+          <button type="button" aria-label="Close the guide" onClick={() => useStore.setState({ guide: "" })}>
+            <X size={14} />
           </button>
         </div>
       )}

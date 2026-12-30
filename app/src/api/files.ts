@@ -52,6 +52,11 @@ export async function pickExport(name: string, bambu: boolean): Promise<string |
   return p && bambu && /\.3mf$/i.test(p) && !/\.gcode\.3mf$/i.test(p) ? p.replace(/\.3mf$/i, ".gcode.3mf") : p;
 }
 
+/** A place for the file handed to Bambu Connect. */
+export const bambuTemp = (name: string) => invoke<string>("bambu_temp", { name });
+/** Asks the system to open the file in Bambu Connect. */
+export const bambuOpen = (path: string, name: string) => invoke<void>("bambu_open", { path, name });
+
 /** Files dropped on the window or opened through the system. Returns a function that stops listening. */
 export function onFiles(open: (files: Source[], projects: string[]) => void, hover: (over: boolean) => void): () => void {
   if (isTauri()) {

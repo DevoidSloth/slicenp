@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CircleHelp, FolderOpen, Moon, Redo2, Save, SunMedium, SunMoon, Undo2, X } from "lucide-react";
+import { CircleHelp, FlaskConical, FolderOpen, Moon, Redo2, Save, SunMedium, SunMoon, Undo2, X } from "lucide-react";
 import type { Level, Vec3 } from "./api/types";
 import { onFiles, pickModels, pickProject, pickSaveProject } from "./api/files";
 import { arrange, cancel, dismiss, duplicate, editLoads, loadModels, openProject, orient, redo, remove, saveProject, select, setMode, setTab, setTheme, setTool, setTransform, slice, start, undo, useStore, type Tab, type Theme } from "./store";
 import type { Range } from "./three/Beads";
 import type { Viewport } from "./three/Viewport";
+import { CalibrationDialog } from "./ui/Calibration";
 import { IconButton, Segmented } from "./ui/controls";
+import { Dialog } from "./ui/Dialog";
 import { LayerRail } from "./ui/LayerRail";
 import { LeftPanel } from "./ui/LeftPanel";
 import { PlatePanel } from "./ui/PlatePanel";
@@ -46,7 +48,7 @@ const THEMES: Record<Theme, [Theme, typeof Moon, string]> = {
   dark: ["system", Moon, "Dark theme"],
 };
 
-function TopBar({ onHelp }: { onHelp: () => void }) {
+function TopBar({ onHelp, onCalibrate }: { onHelp: () => void; onCalibrate: () => void }) {
   const { tab, mode, theme, undo: u, redo: r, busy } = useStore();
   const [next, Icon, name] = THEMES[theme];
   return (
@@ -68,6 +70,11 @@ function TopBar({ onHelp }: { onHelp: () => void }) {
         <IconButton label="Redo" keys={mac ? "⇧⌘Z" : "Ctrl+Y"} disabled={!r.length || !!busy} onClick={() => void redo()}>
           <Redo2 size={16} />
         </IconButton>
+        {mode !== "simple" && (
+          <IconButton label="Calibration prints" disabled={!!busy} onClick={onCalibrate}>
+            <FlaskConical size={16} />
+          </IconButton>
+        )}
       </div>
       <nav className="tabs" aria-label="Workspace">
         {TABS.map(([t, n]) => (
@@ -104,7 +111,7 @@ const KEYS: [string, string][] = [
   [mac ? "⇧⌘Z" : "Ctrl+Y", "Redo"],
   ["V, M, R, S", "Select, move, rotate, scale"],
   ["F", "Lay a face on the plate"],
-  ["P", "Paint colors"],
+  ["P", "Paint colors, supports and seams"],
   ["A", "Arrange all parts"],
   ["O", "Auto orient the selected part"],
   [CTRL + "D", "Duplicate"],
@@ -115,16 +122,8 @@ const KEYS: [string, string][] = [
   ["Esc", "Cancel, or clear the selection"],
 ];
 function Shortcuts({ onClose }: { onClose: () => void }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => ref.current?.showModal(), []);
   return (
-    <dialog ref={ref} className="dialog" onClose={onClose} onClick={(e) => e.target === ref.current && ref.current.close()} aria-labelledby="keys-title">
-      <div className="section-head">
-        <h2 id="keys-title">Keyboard shortcuts</h2>
-        <IconButton label="Close" onClick={() => ref.current?.close()}>
-          <X size={16} />
-        </IconButton>
-      </div>
+    <Dialog title="Keyboard shortcuts" onClose={onClose}>
       <dl>
         {KEYS.map(([k, what]) => (
           <div key={k}>
@@ -133,7 +132,7 @@ function Shortcuts({ onClose }: { onClose: () => void }) {
           </div>
         ))}
       </dl>
-    </dialog>
+    </Dialog>
   );
 }
 
@@ -142,7 +141,7 @@ function useShortcuts(view: React.RefObject<Viewport | null>, help: () => void) 
     const key = (e: KeyboardEvent) => {
       const s = useStore.getState();
       const t = e.target as HTMLElement;
-      if (s.boot !== "ready" || t.closest("dialog, .popover")) return;
+      if (s.boot !== "ready" || document.querySelector("dialog[open], .popover")) return;
       const typing = t.matches("textarea, select, input:not([type=checkbox]):not([type=range])");
       const mod = mac ? e.metaKey : e.ctrlKey;
       const k = e.key.toLowerCase();
@@ -202,9 +201,11 @@ export function App() {
   const view = useRef<Viewport | null>(null);
   const [range, setRange] = useState<Range | null>(null);
   const [help, setHelp] = useState(false);
+  const [calibrating, setCalibrating] = useState(false);
   const [dropping, setDropping] = useState(false);
   const openHelp = useCallback(() => setHelp(true), []);
   const look = useCallback((p: Vec3) => view.current?.lookAt(p), []);
+  const thumbnail = useCallback(() => view.current?.thumbnail(512), []);
   const showHeight = useCallback((z: number | null) => view.current?.showHeight(useStore.getState().tab === "prepare" ? z : null), []);
   useShortcuts(view, openHelp);
 
@@ -245,11 +246,11 @@ export function App() {
     );
   return (
     <div className="app" data-tab={tab} data-mode={mode}>
-      <TopBar onHelp={openHelp} />
+      <TopBar onHelp={openHelp} onCalibrate={() => setCalibrating(true)} />
       <LeftPanel />
       <PlateView view={view} onRange={setRange} dropping={dropping} />
       {tab === "prepare" && mode !== "simple" && <PlatePanel />}
-      {tab === "preview" && <ResultPanel range={range} onLook={look} />}
+      {tab === "preview" && <ResultPanel range={range} onLook={look} thumbnail={thumbnail} />}
       {tab === "strength" && <StrengthPanel onLook={look} />}
       {(tab === "preview" || (tab === "prepare" && mode !== "simple")) && <LayerRail onHover={showHeight} />}
       <div className="toasts" aria-live="polite">
@@ -262,6 +263,7 @@ export function App() {
           </div>
         ))}
       </div>
+      {calibrating && <CalibrationDialog onClose={() => setCalibrating(false)} />}
       {help && <Shortcuts onClose={() => setHelp(false)} />}
     </div>
   );
