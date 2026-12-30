@@ -3,7 +3,7 @@
 //! printer profiles.
 
 use crate::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
@@ -75,7 +75,8 @@ impl Val {
             Val::Num(x) => Ok(x),
             Val::Int(i) => Ok(i as f64),
             Val::Bool(b) => Ok(b as i32 as f64),
-            Val::Str(s) if s.is_empty() => Ok(0.0),
+            Val::Str(s) if s.is_empty() || s == "false" => Ok(0.0),
+            Val::Str(s) if s == "true" => Ok(1.0),
             Val::Str(s) => s.trim().trim_end_matches('%').parse().map_err(|_| err(format!("'{s}' is not a number"))),
             Val::List(_) => Ok(0.0),
         }
@@ -120,8 +121,8 @@ enum Tok {
     Op(&'static str),
 }
 
-const OPS: [&str; 26] = [
-    "==", "!=", "<=", ">=", "&&", "||", "=~", "!~", "<>", "+", "-", "*", "/", "%", "<", ">", "=", "!", "(", ")", "[", "]", ",", "?", ":", ";",
+const OPS: [&str; 27] = [
+    "==", "!=", "<=", ">=", "&&", "||", "=~", "!~", "<>", "+", "-", "*", "/", "%", "<", ">", "=", "!", "(", ")", "[", "]", ",", "?", ":", ";", "~",
 ];
 
 fn lex(s: &str) -> Result<Vec<Tok>> {
@@ -198,6 +199,8 @@ struct Eval<'a> {
     i: usize,
     vars: &'a Vars,
     locals: Vars,
+    /// Names in `locals` that outlive the template.
+    globals: HashSet<String>,
     /// False while skipping the untaken side of a ternary or short-circuit.
     live: bool,
     depth: usize,
@@ -343,7 +346,65 @@ impl Eval<'_> {
         if self.op("!") || self.word("not") {
             return Ok(Val::Bool(!self.unary()?.truth()));
         }
+        // `~name` uses a string as a regular expression; one_of() accepts both.
+        self.op("~");
         self.atom()
+    }
+    fn get(&self, n: &str) -> Option<&Val> {
+        self.locals.get(n).or_else(|| self.vars.get(n))
+    }
+    /// `[local|global] name = expr` or `name[index] = expr`. False if the next tokens are neither.
+    fn assignment(&mut self) -> Result<bool> {
+        let is = |k: usize, o: &str| matches!(self.t.get(k), Some(Tok::Op(x)) if *x == o);
+        let id = |k: usize| match self.t.get(k) {
+            Some(Tok::Id(n)) => Some(n.clone()),
+            _ => None,
+        };
+        let i = self.i;
+        let Some(head) = id(i) else { return Ok(false) };
+        let scope = (head == "local" || head == "global") && id(i + 1).is_some();
+        let at = i + scope as usize;
+        let name = id(at).unwrap_or_default();
+        let mut index = None;
+        if is(at + 1, "=") {
+            self.i = at + 2;
+        } else if !scope && is(at + 1, "[") {
+            let mut depth = 0;
+            let close = (at + 1..self.t.len()).find(|k| {
+                depth += is(*k, "[") as i32 - is(*k, "]") as i32;
+                depth == 0
+            });
+            if !close.is_some_and(|c| is(c + 1, "=")) {
+                return Ok(false);
+            }
+            self.i = at + 2;
+            index = Some(self.expr()?);
+            self.i += 2;
+        } else {
+            return Ok(false);
+        }
+        let mut v = self.expr()?;
+        if !self.live {
+            return Ok(true);
+        }
+        if let Some(k) = index {
+            let k = k.num()?;
+            match self.get(&name) {
+                Some(Val::List(l)) if k >= 0.0 && (k as usize) < l.len() => {
+                    let mut l = l.clone();
+                    l[k as usize] = v;
+                    v = Val::List(l);
+                }
+                _ => return Err(err(format!("cannot assign to {name}[{k}]"))),
+            }
+        }
+        if head == "local" && scope {
+            self.globals.remove(&name);
+        } else if scope || !self.locals.contains_key(&name) {
+            self.globals.insert(name.clone());
+        }
+        self.locals.insert(name, v);
+        Ok(true)
     }
     fn atom(&mut self) -> Result<Val> {
         let t = self.t.get(self.i).cloned().ok_or_else(|| err("unexpected end of expression"))?;
@@ -354,28 +415,26 @@ impl Eval<'_> {
             Tok::Str(s) | Tok::Re(s) => Ok(Val::Str(s)),
             Tok::Op("(") => {
                 let v = self.expr()?;
-                self.need(")")?;
-                Ok(v)
+                if !self.op(",") {
+                    self.need(")")?;
+                    return Ok(v);
+                }
+                let mut l = vec![v];
+                while !self.op(")") {
+                    l.push(self.expr()?);
+                    if !self.op(",") {
+                        self.need(")")?;
+                        break;
+                    }
+                }
+                Ok(Val::List(l))
             }
             Tok::Id(n) if n == "true" || n == "false" => Ok(Val::Bool(n == "true")),
             Tok::Id(n) if n != "and" && n != "or" && self.op("(") => {
                 let mut a = vec![];
                 if !self.op(")") {
                     loop {
-                        if self.op("(") {
-                            // interpolate_table() rows are parenthesised pairs.
-                            let x = self.expr()?;
-                            if self.op(",") {
-                                let y = self.expr()?;
-                                self.need(")")?;
-                                a.push(Val::List(vec![x, y]));
-                            } else {
-                                self.need(")")?;
-                                a.push(x);
-                            }
-                        } else {
-                            a.push(self.expr()?);
-                        }
+                        a.push(self.expr()?);
                         if self.op(")") {
                             break;
                         }
@@ -385,7 +444,7 @@ impl Eval<'_> {
                 if self.live { call(&n, &a) } else { Ok(Val::Int(0)) }
             }
             Tok::Id(n) => {
-                let v = self.locals.get(&n).or_else(|| self.vars.get(&n)).cloned();
+                let v = self.get(&n).cloned();
                 let idx = if self.op("[") {
                     let x = self.expr()?;
                     self.need("]")?;
@@ -478,8 +537,9 @@ fn call(n: &str, a: &[Val]) -> Result<Val> {
             let q = f(0)?;
             let mut t = vec![];
             for r in &a[1..] {
-                if let Val::List(l) = r {
-                    t.push((l[0].num()?, l[1].num()?));
+                match r {
+                    Val::List(l) if l.len() == 2 => t.push((l[0].num()?, l[1].num()?)),
+                    _ => return Err(err("interpolate_table() rows are (x, y)")),
                 }
             }
             let (Some(first), Some(last)) = (t.first(), t.last()) else { return Err(err("interpolate_table() needs rows")) };
@@ -495,9 +555,20 @@ fn call(n: &str, a: &[Val]) -> Result<Val> {
 /// Renders a template. Unknown variables in live branches are errors: silently
 /// dropping a temperature or coordinate from start G-code is dangerous.
 pub fn render(src: &str, vars: &Vars) -> Result<String> {
+    Ok(run(src, vars)?.0)
+}
+/// Like `render`, and keeps variables the template declares `global` for later templates.
+pub fn render_keep(src: &str, vars: &mut Vars) -> Result<String> {
+    let (out, globals) = run(src, vars)?;
+    vars.extend(globals);
+    Ok(out)
+}
+
+fn run(src: &str, vars: &Vars) -> Result<(String, Vars)> {
     let b = src.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let mut locals = Vars::new();
+    let mut globals = HashSet::new();
     // (this branch live, some branch already taken, parent live)
     let mut st: Vec<(bool, bool, bool)> = vec![];
     let mut i = 0;
@@ -519,7 +590,7 @@ pub fn render(src: &str, vars: &Vars) -> Result<String> {
                     return Err(at(err("unclosed '{'")));
                 }
                 let toks = lex(&src[i + 1..j]).map_err(at)?;
-                let mut e = Eval { t: toks, i: 0, vars, locals: std::mem::take(&mut locals), live, depth: 0 };
+                let mut e = Eval { t: toks, i: 0, vars, locals: std::mem::take(&mut locals), globals: std::mem::take(&mut globals), live, depth: 0 };
                 let mut emit = String::new();
                 while e.i < e.t.len() {
                     let live = st.last().is_none_or(|s| s.0);
@@ -542,28 +613,31 @@ pub fn render(src: &str, vars: &Vars) -> Result<String> {
                         *s = (s.2 && !s.1, true, s.2);
                     } else if e.word("endif") {
                         st.pop().ok_or_else(|| at(err("endif without if")))?;
-                    } else if matches!((e.t.get(e.i), e.t.get(e.i + 1), e.t.get(e.i + 2)), (Some(Tok::Id(a)), Some(Tok::Id(_)), Some(Tok::Op("="))) if a == "local" || a == "global")
-                        || matches!((e.t.get(e.i), e.t.get(e.i + 1)), (Some(Tok::Id(_)), Some(Tok::Op("="))))
-                    {
-                        if matches!((&e.t[e.i], &e.t[e.i + 1]), (Tok::Id(_), Tok::Id(_))) {
-                            e.i += 1;
-                        }
-                        let Tok::Id(name) = e.t[e.i].clone() else { unreachable!() };
-                        e.i += 2;
-                        let v = e.expr().map_err(at)?;
-                        if live {
-                            e.locals.insert(name, v);
-                        }
-                    } else {
+                    } else if !e.assignment().map_err(at)? {
                         let v = e.expr().map_err(at)?;
                         if live {
                             emit += &v.text();
                         }
                     }
                 }
-                locals = e.locals;
+                (locals, globals) = (e.locals, e.globals);
                 out.extend(emit.as_bytes());
                 i = j + 1;
+            }
+            // [list[index]]
+            b'[' if nested(&src[i..]).is_some() => {
+                let n = nested(&src[i..]).unwrap_or(0);
+                if live {
+                    let t = lex(&src[i + 1..i + n]).map_err(at)?;
+                    let mut e = Eval { t, i: 0, vars, locals: std::mem::take(&mut locals), globals: HashSet::new(), live, depth: 0 };
+                    let v = e.expr().map_err(at)?;
+                    if e.i < e.t.len() {
+                        return Err(at(err(format!("cannot read {}", &src[i..=i + n]))));
+                    }
+                    out.extend(v.text().as_bytes());
+                    locals = e.locals;
+                }
+                i += n + 1;
             }
             b'[' => {
                 let j = src[i..].find(']').map(|k| i + k);
@@ -603,7 +677,29 @@ pub fn render(src: &str, vars: &Vars) -> Result<String> {
     if !st.is_empty() {
         return Err(err("missing {endif}"));
     }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    locals.retain(|k, _| globals.contains(k));
+    Ok((String::from_utf8_lossy(&out).into_owned(), locals))
+}
+/// Offset of the last bracket if `s` starts with `[name[...]]`.
+fn nested(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let k = 1 + b[1..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
+    if k == 1 || b[1].is_ascii_digit() || b.get(k) != Some(&b'[') {
+        return None;
+    }
+    let mut depth = 0;
+    for (i, c) in b.iter().enumerate() {
+        match c {
+            b'[' => depth += 1,
+            b']' => depth -= 1,
+            b'\n' => return None,
+            _ => {}
+        }
+        if depth == 0 {
+            return (b[i - 1] == b']').then_some(i);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -628,6 +724,25 @@ mod tests {
         assert_eq!(r("{k > 0 ? \"x\" : nope}"), "x");
         assert_eq!(r("{interpolate_table(5, (0, 0), (10, 100))}"), "50");
         assert_eq!(r("{if k==1}{if k==2}a{else}b{endif}c{endif}"), "bc");
+    }
+    #[test]
+    fn lists_and_assignment() {
+        let r = |s: &str| render(s, &v()).unwrap();
+        assert_eq!(r("M104 S[t[k]] ;[t[0]]"), "M104 S250 ;220");
+        assert_eq!(r("{local a = (1, 20, 300)}{a[k]}{a[1] = 5}{a[1]}"), "205");
+        assert_eq!(r("{t[0] = 1.5 * 2}{t[0]}"), "3");
+        assert_eq!(r("{max((k == 1 ? 4 : 2) + 1, 3)}"), "5");
+        assert_eq!(r("{if (0 <= k && k < 3) then local q=k else local q=3 endif}{q}"), "1");
+        assert!(render("{t[9] = 1}", &v()).is_err());
+        assert!(render("S[nope[0]]", &v()).is_err());
+    }
+    #[test]
+    fn globals_outlive_a_template() {
+        let mut m = v();
+        render_keep("{global soft = \"PLA|TPU\"; local x = 1}", &mut m).unwrap();
+        assert!(!m.contains_key("x"));
+        assert_eq!(render_keep("{if one_of(\"TPU\", ~soft)}y{endif}{soft = 2}", &mut m).unwrap(), "y");
+        assert_eq!(render("[soft]", &m).unwrap(), "2");
     }
     #[test]
     fn errors_are_reported() {

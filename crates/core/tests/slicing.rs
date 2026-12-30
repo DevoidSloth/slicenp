@@ -16,7 +16,7 @@ fn job(printer: &str, mut mesh: Mesh, set: &[(&str, serde_json::Value)]) -> Job 
     }
     let f = c.filament("native/filament/PLA", "").unwrap();
     mesh.place([printer.settings.bed_origin_x + printer.settings.bed_x / 2.0, printer.settings.bed_origin_y + printer.settings.bed_y / 2.0]);
-    Job { printer, process, filaments: vec![f.clone(), f.clone(), f], objects: vec![Object { name: "part".into(), mesh, slot: 1 }], changes: vec![] }
+    Job { printer, process, filaments: vec![f.clone(), f.clone(), f], objects: vec![Object { name: "part".into(), mesh, slot: 1, ..Default::default() }], changes: vec![] }
 }
 fn run(j: &Job) -> Output {
     try_run(j).unwrap()
@@ -124,9 +124,9 @@ fn collision_check_catches_a_wrong_nozzle_claim() {
 fn manual_swap_stops_once_per_change() {
     let mut j = job("native/Creality/Ender-3 0.4", shapes::cuboid(20., 20., 6.), &[("color_change_mode", json!("manual"))]);
     j.changes = vec![
-        Change { z: 2.0, slot: Some(2), pause: false, message: None },
-        Change { z: 4.0, slot: Some(3), pause: false, message: None },
-        Change { z: 5.0, slot: None, pause: true, message: Some("Insert magnet; now".into()) },
+        Change { z: 2.0, slot: Some(2), pause: false, message: None, ..Default::default() },
+        Change { z: 4.0, slot: Some(3), pause: false, message: None, ..Default::default() },
+        Change { z: 5.0, slot: None, pause: true, message: Some("Insert magnet; now".into()), ..Default::default() },
     ];
     let o = run(&j);
     assert_eq!((o.summary.changes, o.summary.manual_pauses), (2, 3));
@@ -143,7 +143,7 @@ fn ams_changes_use_tool_commands_and_a_tower() {
     let mut j = job(P1S, shapes::cuboid(20., 20., 4.), &[]);
     let mut m = shapes::cuboid(20., 20., 4.);
     m.place([160., 128.]);
-    j.objects.push(Object { name: "b".into(), mesh: m, slot: 2 });
+    j.objects.push(Object { name: "b".into(), mesh: m, slot: 2, ..Default::default() });
     let o = run(&j);
     assert!(o.summary.changes >= 18, "{}", o.summary.changes);
     assert!(o.gcode.matches("\nT1\n").count() >= 9);
@@ -197,4 +197,190 @@ fn bad_input_gives_clear_errors() {
     assert!(try_run(&j).err().unwrap().to_string().contains("outside"));
     j.objects.clear();
     assert!(try_run(&j).err().unwrap().to_string().contains("Add a model"));
+}
+
+fn modifier(v: serde_json::Value) -> slicenp_core::region::Modifier {
+    serde_json::from_value(v).unwrap()
+}
+fn length(o: &Output, r: Role) -> f64 {
+    let mut p = o.start;
+    let mut l = 0.0;
+    for c in &o.cmds {
+        if let Cmd::Move(m) = c {
+            if m.role == r && m.e > 0.0 {
+                l += (m.to[0] - p[0]).hypot(m.to[1] - p[1]);
+            }
+            p = m.to;
+        }
+    }
+    l
+}
+
+#[test]
+fn modifiers_change_only_their_region() {
+    for mode in ["planar", "wave"] {
+        let mut j = job(VORON, shapes::cuboid(40., 40., 10.), &[("np_mode", json!(mode)), ("sparse_infill_density", json!(10)), ("sparse_infill_pattern", json!("grid"))]);
+        let c = [j.printer.settings.bed_x / 2.0, j.printer.settings.bed_y / 2.0];
+        let a = run(&j);
+        j.objects[0].mods = vec![modifier(json!({"volume": {"box": {"min": [c[0] - 30.0, c[1] - 30.0, 0], "max": [c[0], c[1] + 30.0, 20]}}, "settings": {"sparse_infill_density": 40}}))];
+        let b = run(&j);
+        assert!(length(&b, Role::SparseInfill) > 1.8 * length(&a, Role::SparseInfill), "{mode}");
+        // An infill-only modifier must not add walls.
+        assert!((length(&b, Role::OuterWall) / length(&a, Role::OuterWall) - 1.0).abs() < 0.01, "{mode}");
+        assert!(b.summary.can_export);
+    }
+}
+
+#[test]
+fn height_ranges_and_objects_take_their_own_settings_and_filament() {
+    let mut j = job(P1S, shapes::cuboid(20., 20., 6.), &[]);
+    let a = run(&j);
+    j.objects[0].mods = vec![modifier(json!({"volume": {"height": {"from": 2, "to": 4}}, "slot": 2, "settings": {"wall_loops": 6}}))];
+    let b = run(&j);
+    assert_eq!(b.summary.changes, 2);
+    assert!(length(&b, Role::InnerWall) > 1.3 * length(&a, Role::InnerWall));
+    j.objects[0].settings.insert("layer_height".into(), json!(0.1));
+    assert!(try_run(&j).err().unwrap().to_string().contains("whole print"));
+}
+
+#[test]
+fn painted_supports_and_seams_are_followed() {
+    // Table: a slab on a leg.
+    let mut m = shapes::cuboid(10., 10., 10.);
+    let mut top = shapes::cuboid(40., 10., 3.);
+    top.map(|p| [p[0], p[1], p[2] + 10.0]);
+    m.append(&top);
+    let mut j = job(VORON, m, &[]);
+    assert_eq!(length(&run(&j), Role::Support), 0.0);
+    let down: Vec<u32> = (0..j.objects[0].mesh.t.len() as u32)
+        .filter(|&k| {
+            let t = j.objects[0].mesh.tri(&j.objects[0].mesh.t[k as usize]);
+            t.iter().all(|v| (v[2] - 10.0).abs() < 1e-6)
+        })
+        .collect();
+    j.objects[0].mods = vec![modifier(json!({"purpose": "support_enforcer", "volume": {"facets": {"triangles": down}}}))];
+    assert!(length(&run(&j), Role::Support) > 10.0);
+    j.objects[0].mods.clear();
+    j.process.settings.enable_support = true;
+    let auto = length(&run(&j), Role::Support);
+    j.objects[0].settings.insert("enable_support".into(), json!(false));
+    assert!(auto > 10.0 && length(&run(&j), Role::Support) == 0.0);
+
+    // Seam on the middle of one cube side.
+    let mut j = job(VORON, shapes::cuboid(20., 20., 6.), &[]);
+    let c = [j.printer.settings.bed_x / 2.0, j.printer.settings.bed_y / 2.0];
+    j.objects[0].mods = vec![modifier(json!({"purpose": "seam_enforcer", "volume": {"box": {"min": [c[0] - 3.0, c[1] - 11.0, 0], "max": [c[0] + 3.0, c[1] - 9.0, 9]}}}))];
+    let o = run(&j);
+    let mut prev = Role::Travel;
+    let (mut pos, mut seams) = (o.start, 0);
+    for c2 in &o.cmds {
+        let Cmd::Move(m) = c2 else { continue };
+        if m.role == Role::OuterWall && prev != Role::OuterWall && m.e > 0.0 {
+            seams += 1;
+            assert!((pos[0] - c[0]).abs() < 3.2 && pos[1] < c[1] - 9.0, "{pos:?}");
+        }
+        prev = m.role;
+        pos = m.to;
+    }
+    assert!(seams >= 29);
+}
+
+/// Reads the G-code text: from the end of the start code on, every stated XY must be on
+/// the usable bed, and the first move must not be sideways.
+#[test]
+fn the_head_never_visits_assumed_positions() {
+    for printer in [P1S, VORON, "native/Creality/Ender-3 0.4", "native/FLSun/V400 0.4"] {
+        let mut j = job(printer, shapes::cuboid(20., 20., 3.), &[("color_change_mode", json!("manual"))]);
+        j.changes = vec![Change { z: 1.5, slot: Some(2), ..Default::default() }];
+        let o = run(&j);
+        let bed = plan::bed_region(&j.printer.settings);
+        let body = o.gcode.split("; MACHINE_START_GCODE_END").nth(1).unwrap().split("; MACHINE_END_GCODE_START").next().unwrap();
+        let mut raised = false;
+        for l in body.lines().filter(|l| l.starts_with("G0") || l.starts_with("G1")) {
+            let v = |c: char| l.split_whitespace().find_map(|w| w.strip_prefix(c).and_then(|x| x.parse::<f64>().ok()));
+            raised |= v('Z').is_some() && v('X').is_none() && v('Y').is_none();
+            if v('X').is_some() || v('Y').is_some() {
+                assert!(raised, "{printer}: sideways before lifting: {l}");
+            }
+            if let (Some(x), Some(y)) = (v('X'), v('Y')) {
+                let p = slicenp_core::geom::p2(x, y);
+                assert!(slicenp_core::geom::contains(&bed, p), "{printer}: {l}");
+            }
+        }
+    }
+}
+
+fn two(printer: &str, gap: f64, set: &[(&str, serde_json::Value)]) -> Job {
+    let mut j = job(printer, shapes::cuboid(20., 20., 12.), set);
+    let mut b = shapes::cuboid(20., 20., 8.);
+    let mc = &j.printer.settings;
+    b.place([mc.bed_origin_x + mc.bed_x / 2.0 + 20.0 + gap, mc.bed_origin_y + mc.bed_y / 2.0]);
+    j.objects.push(Object { name: "low part".into(), mesh: b, slot: 1, ..Default::default() });
+    j
+}
+
+#[test]
+fn printing_by_object_finishes_one_before_the_next() {
+    let set = [("print_sequence", json!("by object"))];
+    let o = run(&two(VORON, 70.0, &set));
+    assert!(o.summary.can_export, "{:?}", o.summary.collisions.first());
+    let xs: Vec<bool> = o.cmds.iter().filter_map(|c| if let Cmd::Move(m) = c { (m.e > 0.0 && m.role == Role::OuterWall).then_some(m.to[0] > 160.0) } else { None }).collect();
+    assert!(xs[0] && !xs[xs.len() - 1]);
+    assert_eq!(xs.windows(2).filter(|w| w[0] != w[1]).count(), 1);
+    // The same material as layer by layer.
+    let r = volume(&o) / volume(&run(&two(VORON, 70.0, &[])));
+    assert!((r - 1.0).abs() < 0.01, "{r}");
+    // Too close for the toolhead: refused.
+    assert!(!run(&two(VORON, 4.0, &set)).summary.can_export);
+}
+
+#[test]
+fn objects_are_labelled_for_firmware_that_can_skip_them() {
+    let g = run(&two(VORON, 20.0, &[])).gcode;
+    assert_eq!(g.matches("EXCLUDE_OBJECT_DEFINE").count(), 2);
+    let mut open: Option<&str> = None;
+    for l in g.lines() {
+        if let Some(n) = l.strip_prefix("EXCLUDE_OBJECT_START NAME=") {
+            assert!(open.is_none());
+            open = Some(n);
+        } else if let Some(n) = l.strip_prefix("EXCLUDE_OBJECT_END NAME=") {
+            assert_eq!(open.take(), Some(n));
+        }
+    }
+    assert!(open.is_none() && g.contains("NAME=low_part_2"));
+    assert!(!run(&two(P1S, 20.0, &[])).gcode.contains("M486"));
+}
+
+#[test]
+fn arcs_follow_the_path_and_keep_the_filament() {
+    let mk = |on: bool| run(&job(VORON, shapes::dome(30., 6., 0.5), &[("enable_arc_fitting", json!(on))])).gcode;
+    let (a, b) = (mk(true), mk(false));
+    assert!(a.lines().any(|l| l.starts_with("G2") || l.starts_with("G3")));
+    let sum = |g: &str| {
+        let (mut e, mut p) = (0.0, [0.0f64; 2]);
+        for l in g.split("; MACHINE_START_GCODE_END").nth(1).unwrap().split("; MACHINE_END_GCODE_START").next().unwrap().lines().filter(|l| ["G0", "G1", "G2", "G3"].contains(&l.split(' ').next().unwrap())) {
+            let v = |c: char| l.split_whitespace().find_map(|w| w.strip_prefix(c).and_then(|x| x.parse::<f64>().ok()));
+            let q = [v('X').unwrap_or(p[0]), v('Y').unwrap_or(p[1])];
+            if let (Some(i), Some(j)) = (v('I'), v('J')) {
+                let c = [p[0] + i, p[1] + j];
+                assert!(((q[0] - c[0]).hypot(q[1] - c[1]) - i.hypot(j)).abs() < 0.03, "{l}");
+            }
+            e += v('E').unwrap_or(0.0);
+            p = q;
+        }
+        e
+    };
+    assert!((sum(&a) / sum(&b) - 1.0).abs() < 1e-3);
+    assert!(a.len() < b.len());
+}
+
+#[test]
+fn manual_changes_park_away_from_reserved_corners() {
+    let c = Catalog::default();
+    for id in c.printers().iter().map(|p| p.id.clone()).filter(|p| p.starts_with("native/")) {
+        let mc = c.printer(&id).unwrap().settings;
+        let mid = slicenp_core::geom::p2(mc.bed_origin_x + mc.bed_x / 2.0, mc.bed_origin_y + mc.bed_y / 2.0);
+        let part = slicenp_core::geom::BBox2 { min: mid, max: mid };
+        assert!(slicenp_core::geom::contains(&plan::bed_region(&mc), gcode::park(&mc, &part)), "{id}");
+    }
 }

@@ -211,6 +211,8 @@ settings!(Process {
     print_flow_ratio: f64 = 1.0, Expert, "Object flow ratio", "", R(0.01, 2.0), "";
     top_solid_infill_flow_ratio: f64 = 1.0, Expert, "Top surface flow ratio", "", R(0.01, 2.0), "";
     bottom_solid_infill_flow_ratio: f64 = 1.0, Expert, "Bottom surface flow ratio", "", R(0.01, 2.0), "";
+    bridge_density: f64 = 100.0, Expert, "Bridge density", "%", R(10.0, 100.0), "Below 100 % leaves gaps between bridge lines, so they cannot push each other down.";
+    thick_bridges: bool = true, Expert, "Thick bridges", "", Any, "Round strands as wide as the nozzle. They span further but look rougher.";
     bridge_flow: f64 = 1.0, Expert, "Bridge flow ratio", "", R(0.01, 2.0), "";
     ["Strength" / "Walls"]
     wall_loops: i64 = 3, Simple, "Walls", "", R(0.0, 1000.0), "More walls add more strength per gram than more infill for most parts.";
@@ -290,7 +292,7 @@ settings!(Process {
     ["Multi-material" / "Changing filament"]
     color_change_mode: String = "auto", Simple, "Filament changes", "", O(&["auto", "manual"]), "Auto uses the printer's AMS, MMU or tool changer. Manual parks, pauses and waits for you to swap filament.";
     manual_change_scope: String = "layer", Advanced, "Manual swaps allowed", "", O(&["layer", "any"]), "Layer only swaps between layers; more than one color inside a layer is an error. Any allows swaps inside layers, which can mean hundreds of pauses.";
-    manual_park_x: f64 = -1.0, Expert, "Park X", "mm", R(-50.0, 2000.0), "Negative = front-left corner of the bed.";
+    manual_park_x: f64 = -1.0, Expert, "Park X", "mm", R(-50.0, 2000.0), "Negative = the bed corner with the most room next to the print.";
     manual_park_y: f64 = -1.0, Expert, "Park Y", "mm", R(-50.0, 2000.0), "";
     manual_park_lift: f64 = 20.0, Advanced, "Park lift", "mm", R(1.0, 200.0), "";
     manual_unload_length: f64 = 0.0, Advanced, "Unload length", "mm", R(0.0, 1000.0), "Filament pulled back before the pause. 0 leaves unloading to you or the printer.";
@@ -317,6 +319,11 @@ settings!(Process {
     fuzzy_skin_thickness: f64 = 0.3, Expert, "Fuzzy thickness", "mm", R(0.0, 2.0), "";
     fuzzy_skin_point_distance: f64 = 0.8, Expert, "Fuzzy point distance", "mm", R(0.1, 5.0), "";
     reduce_infill_retraction: bool = true, Expert, "Skip retraction inside the part", "", Any, "Travel moves that never leave the part do not retract. Saves time; may ooze into infill.";
+    print_sequence: String = "by layer", Advanced, "Print sequence", "", O(&["by layer", "by object"]), "By object finishes one object before the next. Objects need enough distance for the toolhead; this is checked.";
+    exclude_object: bool = true, Advanced, "Allow skipping objects", "", Any, "Labels objects so Klipper, Marlin and RepRapFirmware can cancel one of them during the print. Not available on Bambu Lab printers.";
+    enable_arc_fitting: bool = false, Expert, "Arc fitting", "", Any, "Writes G2/G3 arcs on flat layers for smaller files. Klipper needs [gcode_arcs].";
+    ooze_prevention: bool = false, Expert, "Cool idle nozzles", "", Any, "For printers with several nozzles. Bambu Lab printers do this in their own change G-code.";
+    standby_temperature_delta: i64 = -40, Expert, "Idle nozzle temperature change", "°C", R(-150.0, 0.0), "";
     gcode_comments: bool = false, Expert, "Verbose G-code", "", Any, "";
 });
 

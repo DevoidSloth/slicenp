@@ -9,12 +9,12 @@ use crate::settings::{Filament, Printer, Process, Setting};
 use crate::{materials, native, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 
 pub type Raw = Map<String, Value>;
-type Section = HashMap<String, Raw>;
+type Section = BTreeMap<String, Raw>;
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct Pack {
@@ -58,7 +58,7 @@ impl Pack {
                     };
                     let kind = m.get("type").and_then(Value::as_str).unwrap_or("").to_string();
                     let Some(n) = m.get("name").and_then(Value::as_str).map(String::from) else { continue };
-                    ["from", "setting_id", "filament_id", "description", "thumbnails", "name"].iter().for_each(|k| {
+                    ["from", "setting_id", "description", "thumbnails", "name"].iter().for_each(|k| {
                         m.remove(*k);
                     });
                     match kind.as_str() {
@@ -119,6 +119,45 @@ fn resolve(s: &Section, extra: Option<&Section>, name: &str) -> Option<Raw> {
         out.remove(*k);
     });
     Some(out)
+}
+
+/// One key of the map `resolve` would build, without building it.
+fn lookup<'a>(s: &'a Section, extra: Option<&'a Section>, name: &str, key: &str) -> Option<&'a Value> {
+    let mut cur = name;
+    // Deeper than any real profile, so only a cycle runs into it.
+    for _ in 0..32 {
+        let m = s.get(cur).or_else(|| extra.and_then(|x| x.get(cur)))?;
+        if let Some(v) = m.get(key) {
+            return Some(v);
+        }
+        if let Some(Value::Array(inc)) = m.get("include") {
+            if let Some(v) = inc.iter().rev().filter_map(Value::as_str).find_map(|i| s.get(i)?.get(key)) {
+                return Some(v);
+            }
+        }
+        cur = m.get("inherits").and_then(Value::as_str).filter(|x| !x.is_empty())?;
+    }
+    None
+}
+fn text(v: Option<&Value>) -> String {
+    v.and_then(String::parse_opt).unwrap_or_default()
+}
+/// Names in a list value. Some profiles join them with semicolons.
+fn names(v: Option<&Value>) -> Vec<String> {
+    let l = match v {
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
+        Some(Value::String(x)) => vec![x.as_str()],
+        _ => vec![],
+    };
+    l.iter().flat_map(|x| x.split(';')).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
+}
+/// Whether a preset names this printer. None if it names none.
+fn names_printer(v: Option<&Value>, printer: &str) -> Option<bool> {
+    match v? {
+        Value::Array(a) if !a.is_empty() => Some(a.iter().any(|x| x.as_str() == Some(printer))),
+        Value::String(x) if !x.is_empty() => Some(x.split(',').any(|y| y.trim() == printer)),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -223,14 +262,13 @@ impl Catalog {
                     if s(m, "instantiation") != "true" {
                         continue;
                     }
-                    let Some(r) = resolve(&v.machine, None, n) else { continue };
                     let vendor = if vn == "BBL" { "Bambu Lab" } else { vn };
-                    let model = s(&r, "printer_model");
+                    let model = text(lookup(&v.machine, None, n, "printer_model"));
                     out.push(PrinterRef {
                         id: format!("{pid}/{vn}/{n}"),
                         vendor: vendor.into(),
                         model: model.strip_prefix(vendor).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).unwrap_or(model),
-                        nozzle: num(&r, "nozzle_diameter").unwrap_or(0.4),
+                        nozzle: lookup(&v.machine, None, n, "nozzle_diameter").and_then(f64::parse).unwrap_or(0.4),
                         name: n.clone(),
                         source: p.name.clone(),
                     });
@@ -254,41 +292,47 @@ impl Catalog {
         Ok(Preset { settings: import_printer(&raw), raw })
     }
 
-    fn compatible(m: &Raw, printer: &str) -> bool {
-        let l = list(m, "compatible_printers");
-        l.is_empty() || l.iter().any(|x| x == printer)
-    }
-
     pub fn filaments(&self, printer: &str) -> Vec<PresetRef> {
         let mut out = vec![];
         if let Some((p, v, n)) = self.vendor(printer) {
             let pid = printer.split('/').next().unwrap_or("");
             let vn = printer.split('/').nth(1).unwrap_or("");
-            let defaults = resolve(&v.machine, None, &n).map(|m| list(&m, "default_filament_profile")).unwrap_or_default();
+            let defaults = lookup(&v.machine, None, &n, "default_filament_profile");
             let lib = p.vendors.get(LIBRARY).map(|l| &l.filament);
             for (vname, sec, own) in [(vn, Some(&v.filament), true), (LIBRARY, lib, false)] {
                 for (f, m) in sec.into_iter().flatten() {
                     if s(m, "instantiation") != "true" {
                         continue;
                     }
-                    let Some(r) = resolve(sec.unwrap(), lib, f) else { continue };
+                    let get = |k| lookup(sec.unwrap(), lib, f, k);
                     // Vendor presets must name their printers; library ones fit all.
-                    if own && list(&r, "compatible_printers").is_empty() || !Self::compatible(&r, &n) {
+                    if !names_printer(get("compatible_printers"), &n).unwrap_or(!own) {
                         continue;
                     }
                     out.push(PresetRef {
                         id: format!("{pid}/{vname}/{f}"),
                         name: f.split(" @").next().unwrap_or(f).to_string(),
-                        kind: s(&r, "filament_type"),
+                        kind: text(get("filament_type")),
                         source: p.name.clone(),
                         note: String::new(),
-                        default: defaults.contains(f),
+                        default: false,
                     });
                 }
             }
             // A vendor preset overrides the library entry of the same name.
             out.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.contains(LIBRARY).cmp(&b.id.contains(LIBRARY))));
             out.dedup_by(|a, b| a.name == b.name);
+            // Some profiles name a missing default, or none. PLA is the fallback.
+            let base = |f: &str| f.split(" @").next().unwrap_or(f).trim().to_string();
+            let named = names(defaults).into_iter().find_map(|d| {
+                let full = format!("/{d}");
+                out.iter().position(|x| x.id.ends_with(&full)).or_else(|| out.iter().position(|x| x.name == base(&d)))
+            });
+            let pla = |x: &PresetRef| x.kind == "PLA";
+            let i = named.or_else(|| out.iter().position(|x| x.name == "Generic PLA")).or_else(|| out.iter().position(pla)).unwrap_or(0);
+            if let Some(x) = out.get_mut(i) {
+                x.default = true;
+            }
         }
         out.extend(materials::MATERIALS.iter().map(|m| PresetRef {
             id: format!("native/filament/{}", m.name),
@@ -314,26 +358,35 @@ impl Catalog {
 
     pub fn processes(&self, printer: &str) -> Vec<PresetRef> {
         let mut out = vec![];
-        let nozzle = self.printer(printer).map_or(0.4, |p| p.settings.nozzle_diameter);
+        let nozzle = match self.vendor(printer) {
+            Some((_, v, n)) => lookup(&v.machine, None, &n, "nozzle_diameter").and_then(f64::parse).unwrap_or(0.4),
+            None => self.printer(printer).map_or(0.4, |p| p.settings.nozzle_diameter),
+        };
         if let Some((p, v, n)) = self.vendor(printer) {
             let base = printer.rsplit_once(&format!("/{n}")).map_or("", |x| x.0);
-            let def = resolve(&v.machine, None, &n).map(|m| s(&m, "default_print_profile")).unwrap_or_default();
+            let def = text(lookup(&v.machine, None, &n, "default_print_profile"));
             for (f, m) in &v.process {
                 if s(m, "instantiation") != "true" {
                     continue;
                 }
-                let Some(r) = resolve(&v.process, None, f) else { continue };
-                if !Self::compatible(&r, &n) {
+                let get = |k| lookup(&v.process, None, f, k);
+                if names_printer(get("compatible_printers"), &n) == Some(false) {
                     continue;
                 }
                 out.push(PresetRef {
                     id: format!("{base}/{f}"),
                     name: f.split(" @").next().unwrap_or(f).to_string(),
-                    kind: s(&r, "layer_height"),
+                    kind: text(get("layer_height")),
                     source: p.name.clone(),
                     note: String::new(),
                     default: *f == def,
                 });
+            }
+            if !out.is_empty() && !out.iter().any(|x| x.default) {
+                // The named default does not fit this nozzle: take the usual layer height.
+                let off = |x: &PresetRef| (x.kind.parse::<f64>().unwrap_or(0.0) - nozzle * 0.5).abs();
+                let i = (0..out.len()).min_by(|a, b| off(&out[*a]).total_cmp(&off(&out[*b]))).unwrap_or(0);
+                out[i].default = true;
             }
             out.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.name.cmp(&b.name)));
         }
@@ -426,6 +479,34 @@ fn native_process(name: &str, pr: &Printer) -> Option<Preset<Process>> {
     Some(Preset { raw: p.to_map(), settings: p })
 }
 
+/// The profile's pause command, or the firmware's own if the profile has none that
+/// stops it. Many profiles inherit M601 (Prusa only) or M400 U1 (Bambu only), and a
+/// manual filament swap must never run on without stopping.
+fn pause_code(code: &str, flavor: &str, prusa: bool) -> String {
+    let words = |l: &str| l.split(';').next().unwrap_or("").trim().to_uppercase();
+    let stops = code.lines().map(words).filter(|l| !l.is_empty()).any(|l| {
+        let c = l.split_whitespace().next().unwrap_or("");
+        match flavor {
+            "bambu" => l.starts_with("M400 U1"),
+            "klipper" => matches!(c, "PAUSE" | "M25" | "M600"),
+            "reprapfirmware" => matches!(c, "M226" | "M25" | "M600"),
+            _ => prusa && c == "M601" || c.starts_with('M') && !matches!(c, "M601" | "M400"),
+        }
+    });
+    if stops {
+        return code.trim().into();
+    }
+    match flavor {
+        "bambu" => "M400 U1",
+        "klipper" => "PAUSE",
+        "reprapfirmware" => "M226",
+        "repetier" => "M600",
+        _ if prusa => "M601",
+        _ => "M0",
+    }
+    .into()
+}
+
 fn import_printer(r: &Raw) -> Printer {
     let mut p = Printer::default();
     p.apply(r);
@@ -463,21 +544,16 @@ fn import_printer(r: &Raw) -> Printer {
         p.np_gantry_height = x.max(p.np_nozzle_height);
     }
     p.np_tip_radius = (p.nozzle_diameter * 1.25).max(0.4);
+    // 0 means automatic. Some profiles keep the limit of a larger nozzle.
     if p.max_layer_height < 0.051 {
         p.max_layer_height = p.nozzle_diameter * 0.7;
+    } else if p.max_layer_height > p.nozzle_diameter {
+        p.max_layer_height = p.nozzle_diameter * 0.8;
     }
     if p.min_layer_height < 0.011 {
         p.min_layer_height = p.nozzle_diameter * 0.2;
     }
-    if p.machine_pause_gcode.trim().is_empty() {
-        p.machine_pause_gcode = match p.gcode_flavor.as_str() {
-            "bambu" => "M400 U1",
-            "klipper" => "PAUSE",
-            "reprapfirmware" => "M226",
-            _ => "M0",
-        }
-        .into();
-    }
+    p.machine_pause_gcode = pause_code(&s(r, "machine_pause_gcode"), &p.gcode_flavor, model.contains("Prusa") || s(r, "printer_settings_id").contains("Prusa"));
     p
 }
 
@@ -550,6 +626,10 @@ fn import_process(r: &Raw, pr: &Printer) -> Process {
         m.insert("brim_type".into(), json!("outer_only"));
     }
     p.apply(&m);
+    // Some small-nozzle printers list a process made for a larger nozzle.
+    let cap = |f: f64| (pr.nozzle_diameter * f * 100.0 + 1e-6).floor() / 100.0;
+    p.layer_height = p.layer_height.min(cap(0.8));
+    p.initial_layer_print_height = p.initial_layer_print_height.min(cap(0.8));
     p
 }
 
@@ -589,5 +669,17 @@ mod tests {
         assert_eq!(c.filament("t/V/F @M", "High Temp Plate").unwrap().settings.bed_temperature, 80);
         assert!(c.filaments(id).iter().any(|f| f.name == "F"));
         assert!(c.processes(id)[0].default);
+    }
+    #[test]
+    fn pause_commands() {
+        let f = pause_code;
+        assert_eq!(f("M400 U1", "bambu", false), "M400 U1");
+        assert_eq!(f("M400 U1", "marlin2", true), "M601");
+        assert_eq!(f("M601", "marlin", false), "M0");
+        assert_eq!(f("M601", "klipper", false), "PAUSE");
+        assert_eq!(f("", "reprapfirmware", false), "M226");
+        assert_eq!(f("G91\nG1 Z10\nG90", "repetier", false), "M600");
+        assert_eq!(f("; pause print\nM2000", "marlin", false), "; pause print\nM2000");
+        assert_eq!(f("M25 ;pause print", "marlin", false), "M25 ;pause print");
     }
 }

@@ -104,7 +104,7 @@ mod tests {
     #[test]
     fn single_and_joined_moves_match_kinematics() {
         let mc = Printer { machine_max_speed_x: 1000.0, machine_max_acceleration_x: 1e5, machine_max_acceleration_extruding: 1e5, ..Default::default() };
-        let mv = |x: f64| Cmd::Move(Move { to: [x, 0.0, 0.0], e: 0.0, f: 100.0, accel: 1000.0, role: Role::Travel, slot: 1, layer: 0, w: 0.0, h: 0.0 });
+        let mv = |x: f64| Cmd::Move(Move { to: [x, 0.0, 0.0], e: 0.0, f: 100.0, accel: 1000.0, role: Role::Travel, slot: 1, layer: 0, w: 0.0, h: 0.0, sync: 0 });
         // 100 mm at 100 mm/s with 1000 mm/s2: 0.9 s cruise + 2 * 0.1 s ramps.
         let t: f64 = times(&[mv(100.0)], [0.0; 3], &mc).iter().sum();
         assert!((t - 1.1).abs() < 1e-6, "{t}");

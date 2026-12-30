@@ -51,7 +51,7 @@ Lengths mm, angles degrees, forces N, stresses MPa. Slots are 1-based. Binary ar
 | `project.save` / `project.open` | `{path}` | saved project as JSON file |
 | `model.load` | `{path}` or `{name, data}` (base64) | `[Object]`; `Object = {id, name, slot, info: {triangles, size, min, max, volume_mm3, watertight, open_edges, nonmanifold_edges}, transform: {translate:[x,y], rotate:[rx,ry,rz], scale:[x,y,z]}}` |
 | `model.mesh` | `{id}` | `{positions: base64 f32 xyz per triangle corner, in plate coordinates, paint: base64 u8 per triangle}` |
-| `model.update` | `{id, name?, slot?, transform?}` | `Object` |
+| `model.update` | `{id, name?, slot?, transform?, settings?: {}, modifiers?: [Modifier]}` | `Object` |
 | `model.paint` | `{id, triangles: [int], slot}` (0 clears) | `Object` |
 | `model.duplicate` / `model.remove` | `{id}` | `[Object]` |
 | `model.arrange` | | `[Object]` |
@@ -61,14 +61,18 @@ Lengths mm, angles degrees, forces N, stresses MPa. Slots are 1-based. Binary ar
 | `slice.summary` | | last `Summary` or null |
 | `slice.preview` | | see below |
 | `slice.image` | `{view?: iso/top/front/side/section, layer?, size?}` | `{mime, data: base64 PNG}` |
-| `slice.export` | `{path}` ending `.gcode` or `.gcode.3mf` | `{path, bytes}` |
+| `slice.export` | `{path, thumbnail?: base64 PNG}` ending `.gcode` or `.gcode.3mf` | `{path, bytes}` |
+| `calibration.create` | `{kind: temperature_tower/flow/pressure_advance/max_flow/retraction, from?, to?, step?}` | replaces the plate; as `project.get` plus `guide` |
+| `calibration.end` | | restores the plate and settings from before the test; loading a model does this too. `project.get.calibrating` tells whether a test is active |
+| `printer.test` | `{kind: moonraker/octoprint/prusalink, url, api_key?}` | `{ok, info}` |
+| `printer.send` | as above plus `{start?: bool}` | `{ok, name}` |
 | `strength.analyze` | `LoadCase` | `StrengthReport` |
 | `strength.sweep` | `LoadCase` + `{angles?: [..], azimuths?: [..]}` | `{rows: [{angle, azimuth, mode, safety_factor, printable, limited_angle}], best}` |
 | `strength.optimize` | `LoadCase` + `{apply?: bool}` | `{baseline, candidates: [...], best: {field, settings, safety_factor}, gain, notes}` |
 | `progress` | | `{stage, fraction}` (safe to poll while another call runs) |
 | `cancel` | | stops the running slice or analysis |
 
-`Change = {z, slot?: n, pause?: bool, message?: string}`: from height `z` on, print with `slot`, and/or pause.
+`Change = {z, slot?: n, pause?: bool, message?: string, gcode?: string}`: from height `z` on, print with `slot`, and/or pause.
 
 `Summary = {layers, time_s, filament: [{slot, mm, g, cost}], cost, changes, manual_pauses, warnings: [str],
  field: {mode, limited, max_slope_deg}, collisions: [{x, y, z, depth, layer}], can_export, time_by_role: {role: s}}`
@@ -76,6 +80,12 @@ Lengths mm, angles degrees, forces N, stresses MPa. Slots are 1-based. Binary ar
 `slice.preview = {count, start: b64 f32 xyz*, end: b64 f32 xyz*, width: b64 f32, height: b64 f32, speed: b64 f32,
  role: b64 u8, slot: b64 u8, layer: b64 u32, roles: [name], layer_z: [f]}` one entry per extruded or travel segment
 (role `travel` included; `layer` indexes `layer_z`).
+
+`Object` also carries `settings` (print settings that differ for this object) and `modifiers`. Only the keys in
+`settings.defs → local` may be used there.
+`Modifier = {name, purpose: settings|support_enforcer|support_blocker|seam_enforcer|seam_blocker, volume, settings: {}, slot?: n}`,
+`volume = {height: {from, to}} | {box: {min, max}} | {cylinder: {center, radius, height}} | {sphere: {center, radius}} | {facets: {triangles: [int]}}`.
+Coordinates are relative to the object's `translate`, z from the bed. Painting supports or seams means one modifier with `facets`.
 
 `LoadCase = {fixtures: [Pick], loads: [{pick: Pick, force: [fx, fy, fz]}], voxel?: mm, object?: id}`
 `Pick = {face: "+x"|"-x"|"+y"|"-y"|"+z"|"-z"} | {box: {min: [..], max: [..]}} | {sphere: {center: [..], radius}}`

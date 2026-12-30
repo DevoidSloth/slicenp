@@ -4,24 +4,29 @@ use crate::field::{Field, FieldMode, Layer};
 use crate::geom::*;
 use crate::infill::{self, Ctx, Lightning, Near};
 use crate::mesh::Mesh;
-use crate::profiles::Preset;
+use crate::profiles::{Preset, Raw};
+use crate::region::{self, Modifier, Purpose, Style, Styles};
 use crate::settings::{Filament, Printer, Process};
 use crate::{slice, support, walls, Error, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Object {
     pub name: String,
     /// Plate coordinates.
     pub mesh: Mesh,
     /// 1-based filament slot.
     pub slot: u8,
+    /// Settings that differ from the print's; see `region::local_keys`.
+    pub settings: Raw,
+    /// Later modifiers win where they overlap.
+    pub mods: Vec<Modifier>,
 }
 
-/// From height `z` on, switch filament and/or pause.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+/// From height `z` on, switch filament, pause, run G-code or change retraction.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Change {
     pub z: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -30,6 +35,11 @@ pub struct Change {
     pub pause: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcode: Option<String>,
+    /// Retraction length in mm, used by the retraction test.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retraction: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -87,10 +97,14 @@ pub struct Ex {
     /// Speed per segment; empty = role speed.
     pub speed: Vec<f64>,
     pub spiral: bool,
+    /// Index into `Plan::styles`.
+    pub style: usize,
+    /// Position in the job's object list plus one; 0 = shared.
+    pub object: u16,
 }
 impl Ex {
     pub fn new(role: Role, pts: Path, w: f64) -> Ex {
-        Ex { role, pts, w: vec![w], shift: 0.0, thick: 1.0, flow: 1.0, speed: vec![], spiral: false }
+        Ex { role, pts, w: vec![w], shift: 0.0, thick: 1.0, flow: 1.0, speed: vec![], spiral: false, style: 0, object: 0 }
     }
     pub fn width(&self, i: usize) -> f64 {
         self.w[i.min(self.w.len() - 1)]
@@ -118,6 +132,9 @@ pub struct PlanLayer {
     /// Part outline, used to decide whether a travel needs a retraction.
     pub outline: Region,
     pub pause: Option<String>,
+    /// User G-code run at the start of the layer.
+    pub gcode: Vec<String>,
+    pub retraction: Option<f64>,
     /// Slot changes forced at the start of this layer by the user.
     pub planar: bool,
 }
@@ -138,6 +155,7 @@ pub struct Plan {
     pub first_layer: BBox2,
     pub bbox: BBox2,
     pub widths: Widths,
+    pub styles: Vec<Style>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -178,8 +196,40 @@ impl Progress<'_> {
 
 /// Region of one filament in one layer of one object.
 struct Cell {
+    object: u16,
     slot: u8,
+    /// Style of the walls.
+    style: usize,
     region: Region,
+    /// Styles of the interior; together they cover `region`.
+    fills: Vec<(usize, Region)>,
+}
+impl Cell {
+    /// Splits by a modifier. `f` maps a style to its changed version.
+    fn split(self, r: &Region, walls: bool, slot: Option<u8>, f: &dyn Fn(usize) -> usize) -> Vec<Cell> {
+        let inside = opening(&intersect(&self.region, r), 0.05);
+        if inside.is_empty() {
+            return vec![self];
+        }
+        let mut fin = vec![];
+        let mut fout = vec![];
+        for (st, a) in self.fills {
+            fin.push((f(st), intersect(&a, r)));
+            fout.push((st, diff(&a, r)));
+        }
+        fin.retain(|x| !x.1.is_empty());
+        fout.retain(|x| !x.1.is_empty());
+        if !walls {
+            fout.extend(fin);
+            return vec![Cell { object: self.object, slot: self.slot, style: self.style, region: self.region, fills: fout }];
+        }
+        let outside = opening(&diff(&self.region, r), 0.05);
+        let mut v = vec![Cell { object: self.object, slot: slot.unwrap_or(self.slot), style: f(self.style), region: inside, fills: fin }];
+        if !outside.is_empty() {
+            v.push(Cell { object: self.object, slot: self.slot, style: self.style, region: outside, fills: fout });
+        }
+        v
+    }
 }
 
 pub fn plan(job: &Job, pr: &Progress) -> Result<Plan> {
@@ -229,6 +279,9 @@ pub fn plan(job: &Job, pr: &Progress) -> Result<Plan> {
     let mut full: Vec<Region> = vec![vec![]; n];
     let mut cells: Vec<Vec<Cell>> = (0..n).map(|_| vec![]).collect();
     let mut broken = 0;
+    let styles = Styles::new(ps, mc.nozzle_diameter);
+    let mut hold: Vec<Vec<Region>> = vec![vec![]; 4];
+    let any_support = job.objects.iter().any(|o| supported(o, ps));
     for (oi, o) in job.objects.iter().enumerate() {
         let shrink = job.filaments.get(o.slot as usize - 1).map_or(100.0, |f| f.settings.filament_shrink);
         let mut mesh = o.mesh.clone();
@@ -251,6 +304,23 @@ pub fn plan(job: &Job, pr: &Progress) -> Result<Plan> {
             }
         }
         broken += secs.iter().map(|s| s.open).sum::<usize>();
+        let base = styles.derive(0, oi << 16, &o.settings);
+        let areas: Vec<Vec<Region>> = o.mods.iter().map(|m| region::areas(&m.volume, &o.mesh, &field, &layers, bb)).collect();
+        for (m, a) in o.mods.iter().zip(&areas) {
+            let k = match m.purpose {
+                Purpose::Settings => continue,
+                Purpose::SupportEnforcer => 0,
+                Purpose::SupportBlocker => 1,
+                Purpose::SeamEnforcer => 2,
+                Purpose::SeamBlocker => 3,
+            };
+            add(&mut hold[k], a);
+        }
+        if any_support && !supported(o, ps) {
+            // Nothing under this object: block its whole footprint.
+            let foot = offset(&union_all(&secs.iter().flat_map(|s| s.region.iter().cloned()).collect::<Vec<_>>()), 1.0);
+            add(&mut hold[1], &vec![foot; n]);
+        }
         let earlier: Vec<Region> = if oi > 0 { full.clone() } else { vec![] };
         let done: Vec<(Region, Vec<Cell>)> = secs
             .par_iter()
@@ -269,9 +339,16 @@ pub fn plan(job: &Job, pr: &Progress) -> Result<Plan> {
                 };
                 let c = split
                     .into_iter()
-                    .map(|(slot, r)| Cell { slot, region: windows[i].as_ref().map_or_else(|| r.clone(), |w| opening(&intersect(&r, w), 0.05)) })
-                    .filter(|c| !c.region.is_empty())
-                    .collect();
+                    .map(|(slot, r)| (slot, windows[i].as_ref().map_or_else(|| r.clone(), |w| opening(&intersect(&r, w), 0.05))))
+                    .filter(|c| !c.1.is_empty())
+                    .map(|(slot, r)| Cell { object: oi as u16 + 1, slot, style: base, fills: vec![(base, r.clone())], region: r })
+                    .collect::<Vec<_>>();
+                let c = o.mods.iter().zip(&areas).enumerate().filter(|(_, (m, a))| m.purpose == Purpose::Settings && !a[i].is_empty()).fold(c, |c, (k, (m, a))| {
+                    let f = |st| styles.derive(st, (oi << 16) + k + 1, &m.settings);
+                    // A change by height is the user's explicit choice of filament for the layer.
+                    let slot = m.slot.filter(|_| forced.is_none());
+                    c.into_iter().flat_map(|c| c.split(&a[i], region::splits_walls(m), slot, &f)).collect()
+                });
                 (s.region, c)
             })
             .collect();
@@ -287,19 +364,24 @@ pub fn plan(job: &Job, pr: &Progress) -> Result<Plan> {
 
     (pr.report)("Finding surfaces", 0.2);
     let cover = coverage(&field, &layers, &full, &windows, bb);
-    let supports = if ps.enable_support {
+    let [enforce, block, seam_on, seam_off]: [Vec<Region>; 4] = hold.try_into().unwrap();
+    let supports = if any_support || !enforce.is_empty() {
         (pr.report)("Building supports", 0.25);
         let dz: Vec<f64> = layers.iter().map(|l| l.dz).collect();
         // Shells of TopSurface mode sit on the body and never need support.
         let end = if field.shell.is_some() { layers.iter().position(|l| l.curved).unwrap_or(n) } else { n };
+        let mut sp = ps.clone();
+        sp.enable_support = any_support;
+        let cut = |v: &'_ Vec<Region>| v.get(..end).map_or(vec![], |v| v.to_vec());
+        let (block, enforce) = (cut(&block), cut(&enforce));
         let mut s = support::generate(&support::Input {
             part: &cover[..end],
             dz: &dz[..end],
-            settings: ps,
+            settings: &sp,
             line_w: wd.support,
             bed: bed_region(mc),
-            blockers: &[],
-            enforcers: &[],
+            blockers: &block,
+            enforcers: &enforce,
         });
         s.resize(n, Default::default());
         s
@@ -308,8 +390,9 @@ pub fn plan(job: &Job, pr: &Progress) -> Result<Plan> {
     };
     pr.check()?;
 
-    let lightning = if ps.sparse_infill_pattern == "lightning" { lightning_layers(&layers, &cover, ps, &wd) } else { vec![] };
-    let cx = LayerCx { ps, wd: &wd, field: &field, layers: &layers, cover: &cover, supports: &supports, lightning: &lightning, nozzle: mc.nozzle_diameter };
+    let styles = styles.finish();
+    let lightning = styles.iter().find(|s| s.ps.sparse_infill_pattern == "lightning").map_or(vec![], |s| lightning_layers(&layers, &cover, &s.ps, &s.wd));
+    let cx = LayerCx { ps, wd: &wd, styles: &styles, field: &field, layers: &layers, cover: &cover, supports: &supports, lightning: &lightning, nozzle: mc.nozzle_diameter };
     let done = std::sync::atomic::AtomicUsize::new(0);
     let units: Vec<Vec<Unit>> = (0..n)
         .into_par_iter()
@@ -328,10 +411,45 @@ pub fn plan(job: &Job, pr: &Progress) -> Result<Plan> {
     pr.check()?;
 
     (pr.report)("Ordering toolpaths", 0.8);
-    assemble(job, field, layers, nominal, cover, units, wd, warnings, bb)
+    assemble(job, field, layers, nominal, cover, units, wd, warnings, bb, styles, [seam_on, seam_off])
+}
+
+fn supported(o: &Object, ps: &Process) -> bool {
+    let mut p = Process { enable_support: ps.enable_support, ..Default::default() };
+    if let Some(v) = o.settings.get("enable_support") {
+        p.set("enable_support", v);
+    }
+    p.enable_support
+}
+fn add(to: &mut Vec<Region>, a: &[Region]) {
+    to.resize(a.len(), vec![]);
+    for (t, r) in to.iter_mut().zip(a) {
+        *t = if t.is_empty() { r.clone() } else { union(t, r) };
+    }
+}
+
+/// Whether objects are printed one after the other.
+pub fn by_object(job: &Job) -> bool {
+    job.process.settings.print_sequence == "by object" && job.objects.len() > 1
 }
 
 fn validate(job: &Job, w: &mut Vec<String>) -> Result<()> {
+    let (pp, mc) = (&job.process.settings, &job.printer.settings);
+    let set = p2(pp.manual_park_x, pp.manual_park_y);
+    if set.x >= 0.0 && set.y >= 0.0 && contains(&exclude_region(mc), set) {
+        return Err(Error::Slice(format!("The park position {:.0}, {:.0} lies in an area this printer reserves. Choose another, or set it to -1 for automatic.", set.x, set.y)));
+    }
+    if by_object(job) {
+        if job.process.settings.raft_layers > 0 {
+            return Err(Error::Slice("Printing by object does not work with a raft. Turn off the raft or print by layer.".into()));
+        }
+        let mut h: Vec<f64> = job.objects.iter().map(|o| o.mesh.bounds().1[2]).collect();
+        h.sort_by(f64::total_cmp);
+        let limit = job.printer.settings.np_gantry_height;
+        if h[h.len() - 2] > limit {
+            return Err(Error::Slice(format!("Printing by object allows only the tallest object to be higher than {limit:.0} mm, the space below the gantry. Print by layer instead.")));
+        }
+    }
     let (ps, mc) = (&job.process.settings, &job.printer.settings);
     let e = |m: String| Err(Error::Slice(m));
     if job.objects.is_empty() {
@@ -341,7 +459,7 @@ fn validate(job: &Job, w: &mut Vec<String>) -> Result<()> {
         return e("Choose a filament first.".into());
     }
     let ns = job.filaments.len();
-    let used = job.objects.iter().map(|o| o.slot).chain(job.changes.iter().filter_map(|c| c.slot)).chain(job.objects.iter().flat_map(|o| o.mesh.paint.iter().copied()));
+    let used = job.objects.iter().map(|o| o.slot).chain(job.changes.iter().filter_map(|c| c.slot)).chain(job.objects.iter().flat_map(|o| o.mesh.paint.iter().copied().chain(o.mods.iter().filter_map(|m| m.slot))));
     if let Some(s) = used.max().filter(|&s| s as usize > ns) {
         return e(format!("Filament slot {s} is used but only {ns} filaments are set up."));
     }
@@ -359,6 +477,13 @@ fn validate(job: &Job, w: &mut Vec<String>) -> Result<()> {
     }
     let raft = raft_height(ps);
     for o in &job.objects {
+        region::check(&o.settings, true)?;
+        for m in &o.mods {
+            region::check(&m.settings, false)?;
+            if m.slot == Some(0) {
+                return e("A modifier's filament slot starts at 1.".into());
+            }
+        }
         let (lo, hi) = o.mesh.bounds();
         let eps = 1e-3;
         let (x0, y0) = (mc.bed_origin_x, mc.bed_origin_y);
@@ -509,6 +634,7 @@ fn coverage(f: &Field, layers: &[Layer], full: &[Region], win: &[Option<Region>]
 }
 
 struct LayerCx<'a> {
+    styles: &'a [Style],
     ps: &'a Process,
     wd: &'a Widths,
     field: &'a Field,
@@ -522,6 +648,7 @@ struct LayerCx<'a> {
 /// An island with its walls and fills, printed as one block.
 struct Unit {
     slot: u8,
+    style: usize,
     at: P2,
     walls: Vec<(usize, Ex)>,
     gaps: Vec<Ex>,
@@ -532,20 +659,25 @@ struct Unit {
 
 impl LayerCx<'_> {
     fn units(&self, i: usize, cells: &[Cell]) -> Vec<Unit> {
-        let mut out: Vec<Unit> = cells.iter().flat_map(|c| islands(&c.region).into_iter().map(|isl| (c.slot, isl)).collect::<Vec<_>>()).map(|(s, isl)| self.island(i, s, &isl)).collect();
+        let mut out: Vec<Unit> = cells.iter().flat_map(|c| islands(&c.region).into_iter().map(|isl| {
+            let mut u = self.island(i, c, &isl);
+            u.walls.iter_mut().map(|w| &mut w.1).chain(&mut u.gaps).chain(&mut u.fills).chain(&mut u.ironing).for_each(|e| e.object = c.object);
+            u
+        }).collect::<Vec<_>>()).collect();
         out.extend(self.support_units(i));
         out
     }
 
-    fn island(&self, i: usize, slot: u8, region: &Region) -> Unit {
-        let (ps, wd) = (self.ps, self.wd);
+    fn island(&self, i: usize, cell: &Cell, region: &Region) -> Unit {
+        let slot = cell.slot;
+        let Style { ps, wd } = &self.styles[cell.style];
         let l = &self.layers[i];
         let n = self.layers.len();
         let h = l.dz;
         let first = i == 0;
         let shell = self.field.shell.is_some() && l.curved;
         let w = |x: f64| if first { wd.first } else { x };
-        let mut u = Unit { slot, at: region[0][0], walls: vec![], gaps: vec![], fills: vec![], ironing: vec![], support: false };
+        let mut u = Unit { slot, style: cell.style, at: region[0][0], walls: vec![], gaps: vec![], fills: vec![], ironing: vec![], support: false };
 
         let spiral = ps.spiral_mode && i >= ps.bottom_shell_layers.max(1) as usize;
         let mut count = ps.wall_loops as usize;
@@ -576,7 +708,7 @@ impl LayerCx<'_> {
                 e.w.push(e.w[0]);
             }
             e.pts.push(e.pts[0]);
-            if self.fuzzy(lp.depth) && !first {
+            if fuzzy(ps, lp.depth) && !first {
                 fuzz(&mut e, ps, i as u64);
             }
             if spiral {
@@ -605,23 +737,24 @@ impl LayerCx<'_> {
             e.w = g.w;
             u.gaps.push(e);
         }
+        u.walls.iter_mut().for_each(|w| w.1.style = cell.style);
+        u.gaps.iter_mut().for_each(|g| g.style = cell.style);
         if spiral || ws.inner.is_empty() {
             return u;
         }
-        self.fills(i, n, shell, &ws.inner, &mut u);
+        if let [(st, _)] = cell.fills[..] {
+            self.fills(i, n, shell, &ws.inner, st, &mut u);
+        } else {
+            for (st, r) in &cell.fills {
+                self.fills(i, n, shell, &intersect(&ws.inner, r), *st, &mut u);
+            }
+        }
         u
     }
 
-    fn fuzzy(&self, depth: usize) -> bool {
-        match self.ps.fuzzy_skin.as_str() {
-            "none" => false,
-            "allwalls" => true,
-            _ => depth == 0,
-        }
-    }
-
-    fn fills(&self, i: usize, n: usize, shell: bool, inner: &Region, u: &mut Unit) {
-        let (ps, wd) = (self.ps, self.wd);
+    fn fills(&self, i: usize, n: usize, shell: bool, inner: &Region, style: usize, u: &mut Unit) {
+        let Style { ps, wd } = &self.styles[style];
+        let (f0, i0) = (u.fills.len(), u.ironing.len());
         let l = &self.layers[i];
         let h = l.dz;
         let first = i == 0;
@@ -693,7 +826,7 @@ impl LayerCx<'_> {
         let near = Near::default();
         let mut push = |role: Role, r: &Region, pat: &str, w: f64, a: f64, flow: f64| {
             for isl in islands(&clip(r, w)) {
-                for p in infill::fill(pat, &isl, &ctx(w, 1.0, a), &near) {
+                for p in infill::fill(pat, &isl, &ctx(w, if role == Role::Bridge { ps.bridge_density / 100.0 } else { 1.0 }, a), &near) {
                     if path_len(&p, false) > w * 0.3 {
                         let mut e = Ex::new(role, p, w);
                         e.flow = flow;
@@ -754,6 +887,7 @@ impl LayerCx<'_> {
                 }
             }
         }
+        u.fills[f0..].iter_mut().chain(&mut u.ironing[i0..]).for_each(|e| e.style = style);
     }
 
     fn support_units(&self, i: usize) -> Vec<Unit> {
@@ -766,10 +900,18 @@ impl LayerCx<'_> {
         let p = support::paths(s, i, l.zeta, l.dz, w, self.ps);
         let mk = |v: Vec<Path>, role: Role, slot: i64| -> Option<Unit> {
             let at = v.first()?.first().copied()?;
-            Some(Unit { slot: slot as u8, at, walls: vec![], gaps: vec![], fills: v.into_iter().map(|p| Ex::new(role, p, w)).collect(), ironing: vec![], support: true })
+            Some(Unit { slot: slot as u8, style: 0, at, walls: vec![], gaps: vec![], fills: v.into_iter().map(|p| Ex::new(role, p, w)).collect(), ironing: vec![], support: true })
         };
         // Slot 0 = whatever filament is loaded.
         [mk(p.base, Role::Support, self.ps.support_filament), mk(p.interface, Role::SupportInterface, self.ps.support_interface_filament)].into_iter().flatten().collect()
+    }
+}
+
+fn fuzzy(ps: &Process, depth: usize) -> bool {
+    match ps.fuzzy_skin.as_str() {
+        "none" => false,
+        "allwalls" => true,
+        _ => depth == 0,
     }
 }
 
@@ -908,7 +1050,7 @@ fn lightning_layers(layers: &[Layer], cover: &[Region], ps: &Process, wd: &Width
 }
 
 #[allow(clippy::too_many_arguments)]
-fn assemble(job: &Job, field: Field, layers: Vec<Layer>, nominal: Vec<f64>, cover: Vec<Region>, units: Vec<Vec<Unit>>, wd: Widths, mut warnings: Vec<String>, bb: BBox2) -> Result<Plan> {
+fn assemble(job: &Job, field: Field, layers: Vec<Layer>, nominal: Vec<f64>, cover: Vec<Region>, units: Vec<Vec<Unit>>, wd: Widths, mut warnings: Vec<String>, bb: BBox2, styles: Vec<Style>, seam_areas: [Vec<Region>; 2]) -> Result<Plan> {
     let ps = &job.process.settings;
     let mc = &job.printer.settings;
     let lift = raft_height(ps);
@@ -934,12 +1076,12 @@ fn assemble(job: &Job, field: Field, layers: Vec<Layer>, nominal: Vec<f64>, cove
             let c = Ctx { z, index: k as usize, h, s: walls::spacing(wd.first, h), density: if dense || k == 0 { 0.9 } else { 0.5 }, angle: 0.0, anchor: 2.0 };
             let paths = infill::fill("rectilinear", &foot, &c, &Near::default()).into_iter().map(|p| Ex::new(Role::Support, p, wd.first)).collect();
             let s = if ps.support_filament > 0 { ps.support_filament as u8 } else { job.objects[0].slot };
-            out.push(PlanLayer { layer: Layer { curved: false, zeta: z, dz: h }, z, lift: 0.0, groups: vec![Group { slot: s, paths }], outline: foot.clone(), pause: None, planar: true });
+            out.push(PlanLayer { layer: Layer { curved: false, zeta: z, dz: h }, z, lift: 0.0, groups: vec![Group { slot: s, paths }], outline: foot.clone(), pause: None, gcode: vec![], retraction: None, planar: true });
         }
     }
 
     let manual = ps.color_change_mode == "manual";
-    let mut pauses: Vec<&Change> = job.changes.iter().filter(|c| c.pause).collect();
+    let mut pauses: Vec<&Change> = job.changes.iter().filter(|c| c.pause || c.gcode.is_some() || c.retraction.is_some()).collect();
     pauses.sort_by(|a, b| a.z.total_cmp(&b.z));
     let mut pauses = pauses.into_iter().peekable();
     for (i, mut us) in units.into_iter().enumerate() {
@@ -962,6 +1104,7 @@ fn assemble(job: &Job, field: Field, layers: Vec<Layer>, nominal: Vec<f64>, cove
                 i + 1, nominal[i], order.iter().map(u8::to_string).collect::<Vec<_>>().join(", ")
             )));
         }
+        let hints = [0, 1].map(|k| seam_areas[k].get(i).filter(|r| !r.is_empty()).map(|r| EdgeIndex::new(r)));
         us.iter_mut().filter(|u| u.slot == 0).for_each(|u| u.slot = order[0]);
         let mut groups = vec![];
         for s in order {
@@ -977,20 +1120,40 @@ fn assemble(job: &Job, field: Field, layers: Vec<Layer>, nominal: Vec<f64>, cove
                 // Supports first: overhangs of this layer may rest on them.
                 let k = (0..rest.len()).min_by(|&a, &b| (!rest[a].support, rest[a].at.dist(pos)).partial_cmp(&(!rest[b].support, rest[b].at.dist(pos))).unwrap()).unwrap();
                 let u = rest.swap_remove(k);
-                emit(u, ps, changed && ps.flush_into_infill, i, &mut seams, &mut pos, &mut paths);
+                let sps = &styles[u.style].ps;
+                emit(u, sps, changed && ps.flush_into_infill, i, &hints, &mut seams, &mut pos, &mut paths);
             }
             groups.push(Group { slot: s, paths });
         }
-        let mut pause = None;
+        let (mut pause, mut gcode, mut retraction) = (None, vec![], None);
         while pauses.peek().is_some_and(|c| c.z <= nominal[i] + 1e-6) {
             let c = pauses.next().unwrap();
-            pause = Some(c.message.clone().unwrap_or_else(|| "Paused".into()));
+            gcode.extend(c.gcode.clone());
+            retraction = c.retraction.or(retraction);
+            if c.pause {
+                pause = Some(c.message.clone().unwrap_or_else(|| "Paused".into()));
+            }
         }
-        out.push(PlanLayer { layer: layers[i], z: nominal[i] + lift, lift, groups, outline: cover[i].clone(), pause, planar: !layers[i].curved });
+        out.push(PlanLayer { layer: layers[i], z: nominal[i] + lift, lift, groups, outline: cover[i].clone(), pause, gcode, retraction, planar: !layers[i].curved });
     }
 
-    let mut plan = Plan { tower: None, first_layer: BBox2::of(&first_region), bbox: bb, layers: out, warnings: vec![], field, widths: wd };
-    plan.tower = tower(job, &plan, &mut warnings);
+    // Supports and brims belong to the object they stand next to.
+    let boxes: Vec<BBox2> = job.objects.iter().map(|o| { let (l, h) = o.mesh.bounds(); BBox2 { min: p2(l[0], l[1]), max: p2(h[0], h[1]) } }).collect();
+    for e in out.iter_mut().flat_map(|l| &mut l.groups).flat_map(|g| &mut g.paths) {
+        if e.object == 0 && matches!(e.role, Role::Support | Role::SupportInterface | Role::Brim) && !e.pts.is_empty() {
+            let far = |b: &BBox2| e.pts[0].dist(p2(e.pts[0].x.clamp(b.min.x, b.max.x), e.pts[0].y.clamp(b.min.y, b.max.y)));
+            e.object = (0..boxes.len()).min_by(|&a, &b| far(&boxes[a]).total_cmp(&far(&boxes[b]))).map_or(0, |k| k as u16 + 1);
+        }
+    }
+    let mut plan = Plan { tower: None, first_layer: BBox2::of(&first_region), bbox: bb, layers: out, warnings: vec![], field, widths: wd, styles };
+    if !by_object(job) {
+        plan.tower = tower(job, &plan, &mut warnings);
+    }
+    if let Some(t) = &plan.tower {
+        // Bed levelling must cover the tower as well.
+        plan.first_layer.add(t.rect.min);
+        plan.first_layer.add(t.rect.max);
+    }
     plan.warnings = warnings;
     Ok(plan)
 }
@@ -1034,7 +1197,7 @@ fn adhesion(job: &Job, foot: &Region, wd: &Widths, z: &[f64], layers: &[Layer]) 
     out
 }
 
-fn emit(u: Unit, ps: &Process, infill_first: bool, layer: usize, seams: &mut Vec<P2>, pos: &mut P2, out: &mut Vec<Ex>) {
+fn emit(u: Unit, ps: &Process, infill_first: bool, layer: usize, hints: &Hints, seams: &mut Vec<P2>, pos: &mut P2, out: &mut Vec<Ex>) {
     let fills = |out: &mut Vec<Ex>, pos: &mut P2, f: Vec<Ex>| {
         // Structural layers before the visible one.
         let rank = |r: Role| match r {
@@ -1054,18 +1217,21 @@ fn emit(u: Unit, ps: &Process, infill_first: bool, layer: usize, seams: &mut Vec
     } else {
         // Kept for after the walls.
         let Unit { walls, gaps, fills: f, ironing, .. } = u;
-        emit_walls(walls, ps, layer, seams, pos, out);
+        emit_walls(walls, ps, layer, hints, seams, pos, out);
         nearest(gaps, pos, out);
         fills(out, pos, f);
         nearest(ironing, pos, out);
         return;
     }
-    emit_walls(u.walls, ps, layer, seams, pos, out);
+    emit_walls(u.walls, ps, layer, hints, seams, pos, out);
     nearest(u.gaps, pos, out);
     nearest(u.ironing, pos, out);
 }
 
-fn emit_walls(mut walls: Vec<(usize, Ex)>, ps: &Process, layer: usize, seams: &mut Vec<P2>, pos: &mut P2, out: &mut Vec<Ex>) {
+/// Areas that attract and repel seams.
+type Hints<'a> = [Option<EdgeIndex<'a>>; 2];
+
+fn emit_walls(mut walls: Vec<(usize, Ex)>, ps: &Process, layer: usize, hints: &Hints, seams: &mut Vec<P2>, pos: &mut P2, out: &mut Vec<Ex>) {
     let max = walls.iter().map(|w| w.0).max().unwrap_or(0) as i64;
     let rank = |d: usize, e: &Ex| -> i64 {
         let d = d as i64;
@@ -1089,11 +1255,51 @@ fn emit_walls(mut walls: Vec<(usize, Ex)>, ps: &Process, layer: usize, seams: &m
             })
             .unwrap();
         let (d, mut e) = walls.swap_remove(k);
-        let s = seam(&e.pts, ps, *pos, if d == 0 { Some(seams) } else { None }, layer);
+        let hinted = d == 0 && hints.iter().any(Option::is_some);
+        if hinted && e.w.len() == 1 && e.speed.is_empty() {
+            // Painted areas may lie between corners.
+            e.pts = subdivide(&e.pts, 1.0);
+        }
+        let s = match hinted.then(|| hinted_seam(&e.pts, hints, seams)).flatten() {
+            Some(s) => s,
+            None => seam(&e.pts, ps, *pos, if d == 0 { Some(seams) } else { None }, layer),
+        };
         rotate(&mut e, s);
         *pos = e.pts[e.pts.len() - 1];
         out.push(e);
     }
+}
+
+fn subdivide(p: &[P2], step: f64) -> Path {
+    let mut out = vec![p[0]];
+    for w in p.windows(2) {
+        let n = (w[0].dist(w[1]) / step).ceil().max(1.0) as usize;
+        out.extend((1..=n).map(|k| w[0].lerp(w[1], k as f64 / n as f64)));
+    }
+    out
+}
+
+/// Seam inside a painted area, or outside a blocked one, close to the last seam.
+fn hinted_seam(p: &[P2], hints: &Hints, mem: &mut Vec<P2>) -> Option<usize> {
+    let n = p.len() - 1;
+    let on: Vec<usize> = hints[0].as_ref().map_or(vec![], |h| (0..n).filter(|&i| h.contains(p[i])).collect());
+    let ok: Vec<usize> = if on.is_empty() {
+        let off = hints[1].as_ref()?;
+        let free: Vec<usize> = (0..n).filter(|&i| !off.contains(p[i])).collect();
+        if free.len() == n {
+            return None;
+        }
+        free
+    } else {
+        on
+    };
+    let near = mem.iter().enumerate().flat_map(|(k, q)| ok.iter().map(move |&i| (p[i].dist(*q), k, i))).min_by(|a, b| a.0.total_cmp(&b.0)).filter(|x| x.0 < 3.0);
+    let i = near.map_or_else(|| ok.get(ok.len() / 2).copied(), |x| Some(x.2))?;
+    match near {
+        Some((_, k, _)) => mem[k] = p[i],
+        None => mem.push(p[i]),
+    }
+    Some(i)
 }
 
 fn seam(p: &[P2], ps: &Process, pos: P2, memory: Option<&mut Vec<P2>>, layer: usize) -> usize {

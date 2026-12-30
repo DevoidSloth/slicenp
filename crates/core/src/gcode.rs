@@ -26,6 +26,8 @@ pub struct Move {
     pub layer: u32,
     pub w: f32,
     pub h: f32,
+    /// Axes to state even if they did not change: bits 1, 2, 4 for X, Y, Z.
+    pub sync: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +93,11 @@ struct Writer<'a> {
     job: &'a Job,
     plan: &'a Plan,
     ps: &'a Process,
+    /// Settings of the path being printed.
+    style: &'a Process,
+    retraction: Option<f64>,
+    /// Other G-code may have moved the head since the last own move.
+    lost: bool,
     mc: &'a Printer,
     cmds: Vec<Cmd>,
     pos: [f64; 3],
@@ -107,6 +114,9 @@ struct Writer<'a> {
     pauses: usize,
     fan_over: bool,
     tower_z: f64,
+    /// Object label currently open.
+    object: u16,
+    labels: Vec<String>,
 }
 
 pub fn bead_area(w: f64, h: f64) -> f64 {
@@ -149,18 +159,21 @@ pub fn write(job: &Job, plan: &Plan, pr: &Progress) -> Result<Output> {
         ..Default::default()
     };
     let vars = startvars::base_vars(&job.printer, &job.process, &job.filaments, &facts);
-    let curved = plan.layers.iter().any(|l| !l.planar);
+    let sequence = crate::plan::by_object(job);
+    let curved = sequence || plan.layers.iter().any(|l| !l.planar);
     let mut w = Writer {
         job,
         plan,
-        ps,
+        ps, style: ps,
+        retraction: None,
+        lost: true,
         mc,
         cmds: vec![],
         pos: [bed.min.x, bed.min.y, 10.0],
         slot: first,
         layer: 0,
         retracted: 0.0,
-        map: HMap::new(bed, 1.0),
+        map: HMap::new(bed, 0.5),
         curved,
         tail: vec![],
         facts,
@@ -169,16 +182,43 @@ pub fn write(job: &Job, plan: &Plan, pr: &Progress) -> Result<Output> {
         pauses: 0,
         fan_over: false,
         tower_z: 0.0,
+        object: 0,
+        labels: vec![],
     };
     let start = w.pos;
     w.start()?;
+    w.define_objects();
     let n = plan.layers.len();
-    for (i, l) in plan.layers.iter().enumerate() {
-        if i % 32 == 0 {
-            pr.check()?;
-            (pr.report)("Writing G-code", 0.85 + 0.08 * i as f64 / n as f64);
+    let mut passes: Vec<Option<u16>> = vec![None];
+    if sequence {
+        // Lowest first, so finished objects are in the way as little as possible.
+        let mut o: Vec<u16> = (1..=job.objects.len() as u16).collect();
+        o.sort_by(|a, b| { let h = |k: &u16| job.objects[*k as usize - 1].mesh.bounds().1[2]; h(a).total_cmp(&h(b)) });
+        passes = o.into_iter().map(Some).collect();
+    }
+    let total = n * passes.len();
+    for (k, pass) in passes.iter().enumerate() {
+        for (i, l) in plan.layers.iter().enumerate() {
+            if i % 32 == 0 {
+                pr.check()?;
+                (pr.report)("Writing G-code", 0.85 + 0.08 * (k * n + i) as f64 / total as f64);
+            }
+            let Some(o) = pass else {
+                w.layer(i, l)?;
+                continue;
+            };
+            let mut one = l.clone();
+            // Shared paths, such as the skirt, go with the first object.
+            one.groups.iter_mut().for_each(|g| g.paths.retain(|e| e.object == *o || (k == 0 && e.object == 0)));
+            one.groups.retain(|g| !g.paths.is_empty());
+            if !one.groups.is_empty() {
+                if i == 0 && k > 0 {
+                    let t = w.fil().nozzle_temperature_initial_layer;
+                    w.raw(format!("M104 S{t}"));
+                }
+                w.layer(i, &one)?;
+            }
         }
-        w.layer(i, l)?;
     }
     w.end()?;
 
@@ -190,7 +230,9 @@ pub fn write(job: &Job, plan: &Plan, pr: &Progress) -> Result<Output> {
         vec![]
     };
     if !collisions.is_empty() {
-        warnings.push(format!("The toolhead would touch the print in {} places (deepest {:.2} mm). Lower the slope or amplitude, or correct the toolhead clearance.", collisions.len(), collisions[0].depth));
+        warnings.push(if sequence {
+            format!("The toolhead would touch a finished object in {} places. Move the objects further apart or print by layer.", collisions.len())
+        } else { format!("The toolhead would touch the print in {} places (deepest {:.2} mm). Lower the slope or amplitude, or correct the toolhead clearance.", collisions.len(), collisions[0].depth) });
     }
     let can_export = collisions.is_empty() || ps.np_collision_policy == "warn";
     (pr.report)("Estimating time", 0.97);
@@ -251,6 +293,7 @@ impl<'a> Writer<'a> {
     fn raw(&mut self, s: impl Into<String>) {
         let s = s.into();
         if !s.trim().is_empty() {
+            self.lost |= moves(&s);
             self.cmds.push(Cmd::Raw(s.trim_end().to_string()));
         }
     }
@@ -259,7 +302,7 @@ impl<'a> Writer<'a> {
             return Ok(String::new());
         }
         startvars::update(&mut self.vars, &self.job.printer, &self.job.process, &self.job.filaments, &self.facts);
-        template::render(t, &self.vars).map_err(|e| Error::Template(format!("{what} G-code, {}", e.to_string().trim_start_matches("Template error: "))))
+        template::render_keep(t, &mut self.vars).map_err(|e| Error::Template(format!("{what} G-code, {}", e.to_string().trim_start_matches("Template error: "))))
     }
     fn klipper(&self) -> bool {
         self.mc.gcode_flavor == "klipper"
@@ -289,13 +332,7 @@ impl<'a> Writer<'a> {
     fn filament_start(&mut self) -> Result<()> {
         let f = self.fil();
         if f.enable_pressure_advance {
-            let k = f.pressure_advance;
-            self.raw(match self.mc.gcode_flavor.as_str() {
-                "klipper" => format!("SET_PRESSURE_ADVANCE ADVANCE={k:.4}"),
-                "reprapfirmware" => format!("M572 D0 S{k:.4}"),
-                "bambu" => format!("M900 K{k:.4} L1000 M10"),
-                _ => format!("M900 K{k:.4}"),
-            });
+            self.raw(crate::calibrate::pa_command(self.mc, f.pressure_advance));
         }
         let g = self.render("Filament start", &f.filament_start_gcode.clone())?;
         self.raw(g);
@@ -316,7 +353,7 @@ impl<'a> Writer<'a> {
 
     fn push(&mut self, to: [f64; 3], e: f64, f: f64, role: Role, w: f64, h: f64) {
         let accel = self.accel(role);
-        self.cmds.push(Cmd::Move(Move { to, e, f, accel, role, slot: self.slot, layer: self.layer, w: w as f32, h: h as f32 }));
+        self.cmds.push(Cmd::Move(Move { to, e, f, accel, role, slot: self.slot, layer: self.layer, w: w as f32, h: h as f32, sync: 0 }));
         self.pos = to;
     }
     fn go(&mut self, to: [f64; 3], f: f64) {
@@ -325,7 +362,7 @@ impl<'a> Writer<'a> {
         }
     }
     fn accel(&self, r: Role) -> f64 {
-        let p = self.ps;
+        let p = self.style;
         let d = p.default_acceleration;
         let or = |x: f64| if x > 0.0 { x } else { d };
         let a = if r == Role::Travel {
@@ -345,7 +382,7 @@ impl<'a> Writer<'a> {
         a.min(cap.max(1.0))
     }
     fn speed(&self, r: Role) -> f64 {
-        let p = self.ps;
+        let p = self.style;
         let k = p.speed_factor / 100.0;
         if self.layer == 0 {
             return k * match r {
@@ -372,7 +409,7 @@ impl<'a> Writer<'a> {
     fn retraction(&self) -> (f64, f64, f64) {
         let (f, m) = (self.fil(), self.mc);
         let or = |a: f64, b: f64| if a >= 0.0 { a } else { b };
-        (or(f.filament_retraction_length, m.retraction_length), or(f.filament_retraction_speed, m.retraction_speed).max(1.0), or(f.filament_z_hop, m.z_hop))
+        (self.retraction.unwrap_or(or(f.filament_retraction_length, m.retraction_length)), or(f.filament_retraction_speed, m.retraction_speed).max(1.0), or(f.filament_z_hop, m.z_hop))
     }
     fn retract(&mut self, wipe: bool) {
         let (len, v, _) = self.retraction();
@@ -380,7 +417,7 @@ impl<'a> Writer<'a> {
         if left <= 1e-6 {
             return;
         }
-        if wipe && self.mc.wipe && self.mc.wipe_distance > 0.0 && self.tail.len() > 1 {
+        if wipe && !self.lost && self.mc.wipe && self.mc.wipe_distance > 0.0 && self.tail.len() > 1 {
             // Pull most of the filament while retracing the last bead.
             let mut dist = self.mc.wipe_distance;
             let share = left * 0.7;
@@ -430,6 +467,23 @@ impl<'a> Writer<'a> {
         let (a, b) = (p2(self.pos[0], self.pos[1]), p2(to[0], to[1]));
         let d = a.dist(b);
         let v = self.ps.travel_speed;
+        if self.lost {
+            // Straight up from wherever the head is, across above everything printed, then down.
+            self.lost = false;
+            self.retract(false);
+            let vz = self.mc.machine_max_speed_z;
+            let z = self.map.top.max(to[2]) + self.retraction().2.max(2.0);
+            let z = z.min(self.mc.printable_height.max(self.map.top.max(to[2]) + 0.2));
+            for (at, f, sync) in [([self.pos[0], self.pos[1], z], vz, 4), ([to[0], to[1], z], v, 7)] {
+                self.push(at, 0.0, f, Role::Travel, 0.0, 0.0);
+                if let Some(Cmd::Move(m)) = self.cmds.last_mut() {
+                    m.sync = sync;
+                }
+            }
+            self.go(to, vz);
+            self.unretract();
+            return;
+        }
         if d < 0.05 && (to[2] - self.pos[2]).abs() < 0.05 {
             self.go(to, v.min(self.slope_cap(self.pos, to)));
             return;
@@ -437,10 +491,9 @@ impl<'a> Writer<'a> {
         let inside = outline.is_some_and(|o| self.ps.reduce_infill_retraction && o.contains(a) && o.contains(b) && !o.crosses(a, b));
         let hop = self.retraction().2;
         let zmax = self.mc.printable_height.max(to[2]);
-        // On curved layers the straight line between two points can cut through a crest.
-        let ridge = if self.curved && d > 0.6 { self.map.max_along(a, b, self.mc.np_nozzle_radius) } else { 0.0 };
         let low = self.pos[2].max(to[2]);
-        let blocked = ridge > self.pos[2].min(to[2]) + 0.02;
+        // On curved layers the straight line between two points can cut through a crest.
+        let blocked = self.curved && d > 0.6 && !self.clear(a, b, self.pos[2], to[2]);
         if (d < self.mc.retraction_minimum_travel || inside) && !blocked {
             let f = v.min(self.slope_cap(self.pos, to));
             self.go(to, f);
@@ -448,15 +501,37 @@ impl<'a> Writer<'a> {
             return;
         }
         self.retract(true);
-        let z = if blocked { low.max(ridge) + hop.max(0.3) } else { low + hop };
-        let z = z.min(zmax.max(ridge + 0.2));
+        let mut z = low + hop;
+        if self.curved {
+            // Lift only as far as this move needs.
+            let top = self.map.top + hop.max(0.3);
+            z = low + hop.max(0.2);
+            while z < top && !self.clear(a, b, z, z) {
+                z += 0.2;
+            }
+            z = z.min(top.max(low));
+        }
+        let z = z.min(zmax.max(low));
         let vz = self.mc.machine_max_speed_z;
         if z > self.pos[2] + 1e-6 {
             self.go([self.pos[0], self.pos[1], z], vz);
         }
-        self.go([to[0], to[1], z], v);
+        let over = [to[0], to[1], z];
+        self.go(over, v.min(self.slope_cap(self.pos, over)));
         self.go(to, vz);
         self.unretract();
+    }
+
+    /// Whether the toolhead passes between two points without touching the print.
+    fn clear(&self, a: P2, b: P2, za: f64, zb: f64) -> bool {
+        let t = self.mc.tool();
+        // Half of what the final check tolerates.
+        let slack = 0.4 * collide::tolerance(&t, self.ps.layer_height, self.plan.field.max_slope_deg);
+        let n = (a.dist(b) / 0.8).ceil().max(1.0) as usize;
+        (0..=n).all(|k| {
+            let u = k as f64 / n as f64;
+            self.map.hit(a.lerp(b, u), za + (zb - za) * u, &t, slack).is_none()
+        })
     }
 
     /// Lifts a path onto its layer. Splits where the layer has no thickness.
@@ -511,6 +586,7 @@ impl<'a> Writer<'a> {
         if e.pts.len() < 2 {
             return;
         }
+        self.style = &self.plan.styles[e.style].ps;
         let closed = e.closed();
         let over = matches!(e.role, Role::Bridge | Role::OverhangWall);
         for mut pts in self.lift(e, l) {
@@ -532,10 +608,10 @@ impl<'a> Writer<'a> {
             }
             let small = closed && matches!(e.role, Role::OuterWall) && path_len(&e.pts, false) < 2.0 * PI * self.ps.small_perimeter_threshold;
             let fil = self.fil();
-            let ratio = fil.filament_flow_ratio * self.ps.print_flow_ratio / area_of(fil);
+            let ratio = fil.filament_flow_ratio * self.style.print_flow_ratio / area_of(fil);
             let mut base = self.speed(e.role);
             if small && self.layer > 0 {
-                base = base.min(self.ps.small_perimeter_speed);
+                base = base.min(self.style.small_perimeter_speed);
             }
             self.tail.clear();
             self.tail.push(pts[0].p);
@@ -550,7 +626,7 @@ impl<'a> Writer<'a> {
                 let dz = b.p[2] - a.p[2];
                 let len = (xy * xy + dz * dz).sqrt();
                 let (bw, th) = ((a.w + b.w) * 0.5, (a.th + b.th) * 0.5);
-                let ar = if e.role == Role::Bridge {
+                let ar = if e.role == Role::Bridge && self.style.thick_bridges {
                     PI * self.mc.nozzle_diameter * self.mc.nozzle_diameter / 4.0
                 } else {
                     bead_area(bw, th)
@@ -595,6 +671,11 @@ impl<'a> Writer<'a> {
             }
             self.raw(s);
         }
+        self.retraction = l.retraction.or(self.retraction);
+        for g in &l.gcode {
+            let g = self.render("Custom", g)?;
+            self.raw(format!("; CUSTOM_GCODE\n{g}"));
+        }
         if let Some(m) = &l.pause {
             self.pause(m, None)?;
         }
@@ -619,11 +700,49 @@ impl<'a> Writer<'a> {
                 self.tower(t, 0, 0, l);
             }
             for e in &g.paths {
+                self.label(e.object);
                 self.extrude(e, l, Some(&outline));
             }
+            self.label(0);
         }
         self.cool(begin, i);
         Ok(())
+    }
+
+    /// Announces the objects to firmware that can skip them.
+    fn define_objects(&mut self) {
+        let f = self.mc.gcode_flavor.as_str();
+        if !self.ps.exclude_object || self.mc.is_bambu() || !["klipper", "marlin2", "reprapfirmware"].contains(&f) {
+            return;
+        }
+        for (i, o) in self.job.objects.iter().enumerate() {
+            let name: String = o.name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+            self.labels.push(format!("{name}_{}", i + 1));
+        }
+        let g = if self.klipper() {
+            self.job.objects.iter().zip(&self.labels).map(|(o, n)| {
+                let (l, h) = o.mesh.bounds();
+                format!("EXCLUDE_OBJECT_DEFINE NAME={n} CENTER={:.2},{:.2} POLYGON=[[{x0:.2},{y0:.2}],[{x1:.2},{y0:.2}],[{x1:.2},{y1:.2}],[{x0:.2},{y1:.2}]]", (l[0] + h[0]) / 2.0, (l[1] + h[1]) / 2.0, x0 = l[0], y0 = l[1], x1 = h[0], y1 = h[1])
+            }).collect::<Vec<_>>().join("\n")
+        } else {
+            format!("M486 T{}", self.labels.len())
+        };
+        self.cmds.push(Cmd::Raw(g));
+    }
+    fn label(&mut self, to: u16) {
+        if self.labels.is_empty() || to == self.object {
+            return;
+        }
+        let g = if self.klipper() {
+            let mut g = vec![];
+            if self.object > 0 { g.push(format!("EXCLUDE_OBJECT_END NAME={}", self.labels[self.object as usize - 1])) }
+            if to > 0 { g.push(format!("EXCLUDE_OBJECT_START NAME={}", self.labels[to as usize - 1])) }
+            g.join("\n")
+        } else {
+            format!("M486 S{}", to as i64 - 1)
+        };
+        self.object = to;
+        self.cmds.push(Cmd::Raw(g));
     }
 
     /// Prime tower slice: frame plus dense bands for this layer's changes.
@@ -694,6 +813,10 @@ impl<'a> Writer<'a> {
         self.restore();
         let f = self.fil();
         let t = if self.layer == 0 { f.nozzle_temperature_initial_layer } else { f.nozzle_temperature };
+        if self.ps.ooze_prevention && !self.mc.is_bambu() && !self.mc.single_extruder_multi_material {
+            let idle = self.job.filaments[from as usize - 1].settings.nozzle_temperature + self.ps.standby_temperature_delta;
+            self.raw(format!("M104 T{} S{}", from - 1, idle.max(0)));
+        }
         self.raw(format!("M109 S{t}"));
         // The change routine leaves the nozzle primed.
         self.retracted = 0.0;
@@ -709,10 +832,14 @@ impl<'a> Writer<'a> {
         let back = self.pos;
         let z = (self.map.top.max(self.pos[2]) + ps.manual_park_lift).min(mc.printable_height.max(self.map.top + 0.5));
         self.go([back[0], back[1], z], mc.machine_max_speed_z);
-        let px = if ps.manual_park_x >= 0.0 { ps.manual_park_x } else { mc.bed_origin_x + if mc.bed_round { mc.bed_x / 2.0 } else { 5.0 } };
-        let py = if ps.manual_park_y >= 0.0 { ps.manual_park_y } else { mc.bed_origin_y + 5.0 };
+        let corner = park(mc, &self.plan.bbox);
+        let px = if ps.manual_park_x >= 0.0 { ps.manual_park_x } else { corner.x };
+        let py = if ps.manual_park_y >= 0.0 { ps.manual_park_y } else { corner.y };
         self.go([px, py, z], ps.travel_speed);
-        if swap.is_some() && ps.manual_unload_length > 0.0 {
+        let t = if ps.manual_change_gcode.trim().is_empty() { mc.machine_pause_gcode.clone() } else { ps.manual_change_gcode.clone() };
+        // M600 unloads, loads and purges by itself.
+        let own = !t.lines().any(|l| l.trim_start().starts_with("M600"));
+        if own && swap.is_some() && ps.manual_unload_length > 0.0 {
             // Short push first so the tip comes out clean.
             self.raw(format!("G92 E0\nG1 E5 F300\nG1 E-{:.1} F1500\nG92 E0", ps.manual_unload_length));
         }
@@ -721,15 +848,15 @@ impl<'a> Writer<'a> {
         if !mc.is_bambu() {
             let _ = writeln!(g, "M117 {clean}");
         }
-        let t = if ps.manual_change_gcode.trim().is_empty() { mc.machine_pause_gcode.clone() } else { ps.manual_change_gcode.clone() };
         g += &self.render("Pause", &t)?;
+        self.lost = true;
         self.cmds.push(Cmd::Dwell(if swap.is_some() { 120.0 } else { 30.0 }, g));
         self.restore();
         if let Some(s) = swap {
             let f = &self.job.filaments[s as usize - 1].settings;
             let t = if self.layer == 0 { f.nozzle_temperature_initial_layer } else { f.nozzle_temperature };
             let mut g = format!("M109 S{t}\n");
-            if ps.manual_purge_length > 0.0 {
+            if own && ps.manual_purge_length > 0.0 {
                 let r = self.retraction().0;
                 let v = (f.filament_max_volumetric_speed * 0.5 / area_of(f) * 60.0).min(600.0);
                 let _ = writeln!(g, "; purge\nG1 E{:.2} F{v:.0}\nG4 P2000\nG1 E-{r:.2} F{:.0}\nG92 E0", ps.manual_purge_length, self.retraction().1 * 60.0);
@@ -896,24 +1023,27 @@ fn emit(w: &Writer, start: [f64; 3], t: &[f64], prep: f64, sum: &Summary) -> Str
     let (mut width, mut height) = (0f32, 0f32);
     let mut elapsed = prep;
     let mut shown = u64::MAX;
-    let mut known = false;
     let num = |o: &mut String, c: char, v: f64, d: usize| {
         let s = format!("{v:.d$}");
         let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { &s };
         let _ = write!(o, " {c}{}", if s == "-0" { "0" } else { s });
     };
-    for (c, dt) in w.cmds.iter().zip(t) {
+    let arcs = ps.enable_arc_fitting && ["marlin", "marlin2", "klipper", "reprapfirmware"].contains(&mc.gcode_flavor.as_str());
+    let mut done = 0;
+    for (ci, (c, dt)) in w.cmds.iter().zip(t).enumerate() {
         elapsed += dt;
+        if ci < done {
+            continue;
+        }
         match c {
             Cmd::Raw(s) | Cmd::Dwell(_, s) => {
-                if role != Role::Custom && s.contains("T") {
+                if role != Role::Custom && s.contains('T') && !s.starts_with("EXCLUDE_OBJECT") && !s.starts_with("M486") {
                     let _ = writeln!(o, "{}", if bambu { "; FEATURE: Custom" } else { ";TYPE:Custom" });
                     role = Role::Custom;
                 }
                 o.push_str(s);
                 o.push('\n');
                 (feed, acc) = (0.0, 0.0);
-                known = false;
                 if s.contains("G92 E0") {
                     e_abs = 0.0;
                 }
@@ -977,15 +1107,32 @@ fn emit(w: &Writer, start: [f64; 3], t: &[f64], prep: f64, sum: &Summary) -> Str
                     let _ = if w.klipper() { writeln!(o, "SET_VELOCITY_LIMIT SQUARE_CORNER_VELOCITY={j}") } else { writeln!(o, "M205 X{j} Y{j}") };
                 }
                 let mv = [0, 1, 2].map(|k| (m.to[k] - pos[k]).abs() > 5e-4);
-                if !mv.iter().any(|x| *x) && m.e.abs() < 1e-6 {
+                if !mv.iter().any(|x| *x) && m.e.abs() < 1e-6 && m.sync == 0 {
+                    continue;
+                }
+                if let Some((j, q, ccw)) = if arcs { arc(&w.cmds, ci, pos, 0.02) } else { None } {
+                    let run = w.cmds[ci..=j].iter().filter_map(|c| if let Cmd::Move(m) = c { Some(m) } else { None });
+                    let (e, to) = run.fold((0.0, pos), |a, m| (a.0 + m.e, m.to));
+                    e_abs += e;
+                    o.push_str(if ccw { "G3" } else { "G2" });
+                    num(&mut o, 'X', to[0], 3);
+                    num(&mut o, 'Y', to[1], 3);
+                    num(&mut o, 'I', q.x - pos[0], 3);
+                    num(&mut o, 'J', q.y - pos[1], 3);
+                    num(&mut o, 'E', if mc.use_relative_e_distances { e } else { e_abs }, 5);
+                    feed = (m.f * 60.0).round().max(1.0);
+                    num(&mut o, 'F', feed, 0);
+                    o.push('\n');
+                    pos = to;
+                    done = j + 1;
                     continue;
                 }
                 o.push_str(if m.e == 0.0 { "G0" } else { "G1" });
-                // After custom G-code the real position is unknown: state every axis.
-                if mv[0] || !known { num(&mut o, 'X', m.to[0], 3) }
-                if mv[1] || !known { num(&mut o, 'Y', m.to[1], 3) }
-                if mv[2] || !known { num(&mut o, 'Z', m.to[2] + mc.z_offset, 3) }
-                known = true;
+                for (k, c) in ['X', 'Y', 'Z'].into_iter().enumerate() {
+                    if mv[k] || m.sync >> k & 1 == 1 {
+                        num(&mut o, c, m.to[k] + if k == 2 { mc.z_offset } else { 0.0 }, 3);
+                    }
+                }
                 if m.e != 0.0 {
                     e_abs += m.e;
                     num(&mut o, 'E', if mc.use_relative_e_distances { m.e } else { e_abs }, 5);
@@ -1004,6 +1151,83 @@ fn emit(w: &Writer, start: [f64; 3], t: &[f64], prep: f64, sum: &Summary) -> Str
     let _ = writeln!(o, "M73 P100 R0\n; EXECUTABLE_BLOCK_END");
     let _ = writeln!(o, "; filament used [mm] = {}\n; filament used [g] = {}\n; estimated printing time (normal mode) = {}", join(&|u| format!("{:.2}", u.mm)), join(&|u| format!("{:.2}", u.g)), hms(total));
     o
+}
+
+/// Where to stop for a manual change: the usable bed corner with the most room, front first.
+pub fn park(mc: &Printer, part: &BBox2) -> P2 {
+    let (o, x, y) = (p2(mc.bed_origin_x, mc.bed_origin_y), mc.bed_x, mc.bed_y);
+    let c = if mc.bed_round { [p2(x / 2.0, 8.0), p2(x - 8.0, y / 2.0), p2(8.0, y / 2.0), p2(x / 2.0, y - 8.0)] } else { [p2(5.0, 5.0), p2(x - 5.0, 5.0), p2(x - 5.0, y - 5.0), p2(5.0, y - 5.0)] };
+    let bed = crate::plan::bed_region(mc);
+    let mut best = (f64::NEG_INFINITY, o + c[1]);
+    for p in c.map(|p| o + p) {
+        let room = p.dist(p2(p.x.clamp(part.min.x, part.max.x), p.y.clamp(part.min.y, part.max.y))).min(20.0);
+        if contains(&bed, p) && room > best.0 {
+            best = (room, p);
+        }
+    }
+    best.1
+}
+
+/// Longest run of flat extrusions from `i` that lies on one arc: end index, centre, direction.
+fn arc(cmds: &[Cmd], i: usize, from: [f64; 3], tol: f64) -> Option<(usize, P2, bool)> {
+    let Cmd::Move(a) = &cmds[i] else { return None };
+    let mut pts = vec![p2(from[0], from[1])];
+    let mut best = None;
+    if a.e <= 0.0 || a.sync != 0 {
+        return None;
+    }
+    let density = |m: &Move, l: f64| m.e / l.max(1e-9);
+    let d0 = density(a, pts[0].dist(p2(a.to[0], a.to[1])));
+    for (j, c) in cmds.iter().enumerate().skip(i).take(200) {
+        let Cmd::Move(m) = c else { break };
+        let (p, last) = (p2(m.to[0], m.to[1]), pts[pts.len() - 1]);
+        let same = m.role == a.role && (m.f - a.f).abs() < 0.01 && m.accel == a.accel && (m.w - a.w).abs() < 0.01 && (m.h - a.h).abs() < 0.005;
+        if !same || m.e <= 0.0 || (m.to[2] - from[2]).abs() > 1e-6 || (density(m, last.dist(p)) / d0 - 1.0).abs() > 0.02 {
+            break;
+        }
+        pts.push(p);
+        if pts.len() < 5 {
+            continue;
+        }
+        let (u, v) = (pts[pts.len() / 2] - pts[0], p - pts[0]);
+        let k = 2.0 * (u.x * v.y - u.y * v.x);
+        if k.abs() < 1e-6 {
+            break;
+        }
+        let (uu, vv) = (u.x * u.x + u.y * u.y, v.x * v.x + v.y * v.y);
+        let q = pts[0] + p2((v.y * uu - u.y * vv) / k, (u.x * vv - v.x * uu) / k);
+        let r = q.dist(pts[0]);
+        let ccw = k > 0.0;
+        let mut sweep = 0.0;
+        let ok = (0.5..500.0).contains(&r) && pts.windows(2).all(|w| {
+            let (s, t) = (w[0] - q, w[1] - q);
+            let da = (s.x * t.y - s.y * t.x).atan2(s.x * t.x + s.y * t.y);
+            sweep += da.abs();
+            (da > 0.0) == ccw && (q.dist(w[1]) - r).abs() < tol && (q.dist(w[0].lerp(w[1], 0.5)) - r).abs() < tol
+        });
+        if !ok || sweep > 5.0 {
+            break;
+        }
+        best = Some((j, q, ccw));
+    }
+    best
+}
+
+/// Whether raw G-code can leave the head somewhere else.
+fn moves(s: &str) -> bool {
+    s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with(';')).any(|l| {
+        let w = l.split_whitespace().next().unwrap_or("");
+        match w.as_bytes()[0] {
+            b'G' => {
+                let still = ["G4", "G9", "G17", "G21", "G90", "G91", "G92"].contains(&w);
+                let e_only = matches!(w, "G0" | "G1") && !l.split_whitespace().skip(1).any(|p| p.starts_with(['X', 'Y', 'Z']));
+                !still && !e_only
+            }
+            b'M' => ["M0", "M1", "M25", "M226", "M600", "M601", "M620", "M621", "M701", "M702"].contains(&w) || l.starts_with("M400 U1"),
+            // Macros can do anything, apart from Klipper's own setters.
+            _ => !w.starts_with("SET_"),
+        }
+    })
 }
 
 fn feature(r: Role) -> &'static str {
