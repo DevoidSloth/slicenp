@@ -91,6 +91,9 @@ struct Writer<'a> {
     job: &'a Job,
     plan: &'a Plan,
     ps: &'a Process,
+    /// Settings of the path being printed.
+    style: &'a Process,
+    retraction: Option<f64>,
     mc: &'a Printer,
     cmds: Vec<Cmd>,
     pos: [f64; 3],
@@ -153,7 +156,8 @@ pub fn write(job: &Job, plan: &Plan, pr: &Progress) -> Result<Output> {
     let mut w = Writer {
         job,
         plan,
-        ps,
+        ps, style: ps,
+        retraction: None,
         mc,
         cmds: vec![],
         pos: [bed.min.x, bed.min.y, 10.0],
@@ -259,7 +263,7 @@ impl<'a> Writer<'a> {
             return Ok(String::new());
         }
         startvars::update(&mut self.vars, &self.job.printer, &self.job.process, &self.job.filaments, &self.facts);
-        template::render(t, &self.vars).map_err(|e| Error::Template(format!("{what} G-code, {}", e.to_string().trim_start_matches("Template error: "))))
+        template::render_keep(t, &mut self.vars).map_err(|e| Error::Template(format!("{what} G-code, {}", e.to_string().trim_start_matches("Template error: "))))
     }
     fn klipper(&self) -> bool {
         self.mc.gcode_flavor == "klipper"
@@ -289,13 +293,7 @@ impl<'a> Writer<'a> {
     fn filament_start(&mut self) -> Result<()> {
         let f = self.fil();
         if f.enable_pressure_advance {
-            let k = f.pressure_advance;
-            self.raw(match self.mc.gcode_flavor.as_str() {
-                "klipper" => format!("SET_PRESSURE_ADVANCE ADVANCE={k:.4}"),
-                "reprapfirmware" => format!("M572 D0 S{k:.4}"),
-                "bambu" => format!("M900 K{k:.4} L1000 M10"),
-                _ => format!("M900 K{k:.4}"),
-            });
+            self.raw(crate::calibrate::pa_command(self.mc, f.pressure_advance));
         }
         let g = self.render("Filament start", &f.filament_start_gcode.clone())?;
         self.raw(g);
@@ -325,7 +323,7 @@ impl<'a> Writer<'a> {
         }
     }
     fn accel(&self, r: Role) -> f64 {
-        let p = self.ps;
+        let p = self.style;
         let d = p.default_acceleration;
         let or = |x: f64| if x > 0.0 { x } else { d };
         let a = if r == Role::Travel {
@@ -345,7 +343,7 @@ impl<'a> Writer<'a> {
         a.min(cap.max(1.0))
     }
     fn speed(&self, r: Role) -> f64 {
-        let p = self.ps;
+        let p = self.style;
         let k = p.speed_factor / 100.0;
         if self.layer == 0 {
             return k * match r {
@@ -372,7 +370,7 @@ impl<'a> Writer<'a> {
     fn retraction(&self) -> (f64, f64, f64) {
         let (f, m) = (self.fil(), self.mc);
         let or = |a: f64, b: f64| if a >= 0.0 { a } else { b };
-        (or(f.filament_retraction_length, m.retraction_length), or(f.filament_retraction_speed, m.retraction_speed).max(1.0), or(f.filament_z_hop, m.z_hop))
+        (self.retraction.unwrap_or(or(f.filament_retraction_length, m.retraction_length)), or(f.filament_retraction_speed, m.retraction_speed).max(1.0), or(f.filament_z_hop, m.z_hop))
     }
     fn retract(&mut self, wipe: bool) {
         let (len, v, _) = self.retraction();
@@ -511,6 +509,7 @@ impl<'a> Writer<'a> {
         if e.pts.len() < 2 {
             return;
         }
+        self.style = &self.plan.styles[e.style].ps;
         let closed = e.closed();
         let over = matches!(e.role, Role::Bridge | Role::OverhangWall);
         for mut pts in self.lift(e, l) {
@@ -532,10 +531,10 @@ impl<'a> Writer<'a> {
             }
             let small = closed && matches!(e.role, Role::OuterWall) && path_len(&e.pts, false) < 2.0 * PI * self.ps.small_perimeter_threshold;
             let fil = self.fil();
-            let ratio = fil.filament_flow_ratio * self.ps.print_flow_ratio / area_of(fil);
+            let ratio = fil.filament_flow_ratio * self.style.print_flow_ratio / area_of(fil);
             let mut base = self.speed(e.role);
             if small && self.layer > 0 {
-                base = base.min(self.ps.small_perimeter_speed);
+                base = base.min(self.style.small_perimeter_speed);
             }
             self.tail.clear();
             self.tail.push(pts[0].p);
@@ -594,6 +593,11 @@ impl<'a> Writer<'a> {
                 let _ = writeln!(s, "M140 S{}", f.bed_temperature);
             }
             self.raw(s);
+        }
+        self.retraction = l.retraction.or(self.retraction);
+        for g in &l.gcode {
+            let g = self.render("Custom", g)?;
+            self.raw(format!("; CUSTOM_GCODE\n{g}"));
         }
         if let Some(m) = &l.pause {
             self.pause(m, None)?;
@@ -712,7 +716,10 @@ impl<'a> Writer<'a> {
         let px = if ps.manual_park_x >= 0.0 { ps.manual_park_x } else { mc.bed_origin_x + if mc.bed_round { mc.bed_x / 2.0 } else { 5.0 } };
         let py = if ps.manual_park_y >= 0.0 { ps.manual_park_y } else { mc.bed_origin_y + 5.0 };
         self.go([px, py, z], ps.travel_speed);
-        if swap.is_some() && ps.manual_unload_length > 0.0 {
+        let t = if ps.manual_change_gcode.trim().is_empty() { mc.machine_pause_gcode.clone() } else { ps.manual_change_gcode.clone() };
+        // M600 unloads, loads and purges by itself.
+        let own = !t.lines().any(|l| l.trim_start().starts_with("M600"));
+        if own && swap.is_some() && ps.manual_unload_length > 0.0 {
             // Short push first so the tip comes out clean.
             self.raw(format!("G92 E0\nG1 E5 F300\nG1 E-{:.1} F1500\nG92 E0", ps.manual_unload_length));
         }
@@ -721,7 +728,6 @@ impl<'a> Writer<'a> {
         if !mc.is_bambu() {
             let _ = writeln!(g, "M117 {clean}");
         }
-        let t = if ps.manual_change_gcode.trim().is_empty() { mc.machine_pause_gcode.clone() } else { ps.manual_change_gcode.clone() };
         g += &self.render("Pause", &t)?;
         self.cmds.push(Cmd::Dwell(if swap.is_some() { 120.0 } else { 30.0 }, g));
         self.restore();
@@ -729,7 +735,7 @@ impl<'a> Writer<'a> {
             let f = &self.job.filaments[s as usize - 1].settings;
             let t = if self.layer == 0 { f.nozzle_temperature_initial_layer } else { f.nozzle_temperature };
             let mut g = format!("M109 S{t}\n");
-            if ps.manual_purge_length > 0.0 {
+            if own && ps.manual_purge_length > 0.0 {
                 let r = self.retraction().0;
                 let v = (f.filament_max_volumetric_speed * 0.5 / area_of(f) * 60.0).min(600.0);
                 let _ = writeln!(g, "; purge\nG1 E{:.2} F{v:.0}\nG4 P2000\nG1 E-{r:.2} F{:.0}\nG92 E0", ps.manual_purge_length, self.retraction().1 * 60.0);
