@@ -1,7 +1,9 @@
 //! Checks every printer of `packs/orca.npack`. Skipped when the pack is absent.
 
+use serde_json::json;
 use slicenp_core::geom::{p2, BBox2};
 use slicenp_core::profiles::{Catalog, PrinterRef};
+use slicenp_core::session::Session;
 use slicenp_core::startvars::{base_vars, update, PrintFacts};
 use slicenp_core::template::{render_keep, Vars};
 use std::collections::BTreeMap;
@@ -80,6 +82,10 @@ fn every_printer_resolves() {
         if p.max_layer_height <= p.min_layer_height || p.max_layer_height > p.nozzle_diameter * 1.01 {
             say(format!("layer heights {}..{} nozzle {}", p.min_layer_height, p.max_layer_height, p.nozzle_diameter));
         }
+        let pause = p.machine_pause_gcode.as_str();
+        if p.is_bambu() != (r.vendor == "Bambu Lab") || (pause == "M400 U1") != p.is_bambu() || pause.is_empty() {
+            say(format!("pause command {pause:?}"));
+        }
         if r.model.is_empty() || r.vendor.is_empty() {
             say("no model name".into());
         }
@@ -125,10 +131,12 @@ fn every_template_renders() {
         let p = &printer.settings;
         let one = c.filament(&pick.id, &p.curr_bed_type).unwrap();
         let bed = BBox2 { min: p2(p.bed_origin_x, p.bed_origin_y), max: p2(p.bed_origin_x + p.bed_x, p.bed_origin_y + p.bed_y) };
-        for n in [1, 2] {
+        let builtin = c.filament("native/filament/PLA", &p.curr_bed_type).unwrap();
+        let balanced = c.process("native/process/Balanced", p).unwrap();
+        for (n, one, process) in [(1, &one, &process), (2, &one, &process), (2, &builtin, &balanced)] {
             let filaments = vec![one.clone(); n];
             let mut f = facts(bed, n);
-            let mut v = base_vars(&printer, &process, &filaments, &f);
+            let mut v = base_vars(&printer, process, &filaments, &f);
             let mut go = |v: &mut Vars, name: &str, src: &str| {
                 count += 1;
                 for w in names(src).into_iter().filter(|w| !v.contains_key(w)) {
@@ -148,18 +156,18 @@ fn every_template_renders() {
                 go(&mut v, "filament_start", &x.settings.filament_start_gcode);
             }
             (f.layer_num, f.layer_z, f.top_z) = (9, 2.0, 2.5);
-            update(&mut v, &printer, &process, &filaments, &f);
+            update(&mut v, &printer, process, &filaments, &f);
             go(&mut v, "before_layer", &p.before_layer_change_gcode);
             go(&mut v, "layer", &p.layer_change_gcode);
             go(&mut v, "pause", &p.machine_pause_gcode);
             if n == 2 {
-                f.next = 2;
-                update(&mut v, &printer, &process, &filaments, &f);
+                (f.next, f.change_index) = (2, 1);
+                update(&mut v, &printer, process, &filaments, &f);
                 go(&mut v, "change", &p.change_filament_gcode);
                 (f.current, f.next) = (2, 0);
             }
             (f.layer_num, f.layer_z, f.top_z) = (99, 20.0, 20.0);
-            update(&mut v, &printer, &process, &filaments, &f);
+            update(&mut v, &printer, process, &filaments, &f);
             go(&mut v, "filament_end", &one.settings.filament_end_gcode);
             go(&mut v, "end", &p.machine_end_gcode);
         }
@@ -169,4 +177,76 @@ fn every_template_renders() {
         println!("{:5} {e}   {}", l.len(), l[..l.len().min(3)].join(" | "));
     }
     assert!(bad.is_empty(), "{} kinds of failure", bad.len());
+}
+
+/// ASCII STL of a cube.
+fn cube(size: f64) -> String {
+    let q = |a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]| [[a, b, c], [a, c, d]];
+    let (o, s) = (0.0, size);
+    let faces = [
+        q([o, o, o], [o, s, o], [s, s, o], [s, o, o]),
+        q([o, o, s], [s, o, s], [s, s, s], [o, s, s]),
+        q([o, o, o], [s, o, o], [s, o, s], [o, o, s]),
+        q([o, s, o], [o, s, s], [s, s, s], [s, s, o]),
+        q([o, o, o], [o, o, s], [o, s, s], [o, s, o]),
+        q([s, o, o], [s, s, o], [s, s, s], [s, o, s]),
+    ];
+    let mut out = String::from("solid cube\n");
+    for t in faces.iter().flatten() {
+        out += "facet normal 0 0 0\nouter loop\n";
+        t.iter().for_each(|v| out += &format!("vertex {} {} {}\n", v[0], v[1], v[2]));
+        out += "endloop\nendfacet\n";
+    }
+    out + "endsolid cube\n"
+}
+
+/// Slices a cube with a manual pause on one printer of every vendor.
+#[test]
+fn printers_slice_end_to_end() {
+    let Some(c) = catalog() else { return };
+    let all = pack_printers(&c);
+    let must = ["P1S 0.4", "A1 mini 0.4", "X1 Carbon 0.4", "H2D 0.4", "Prusa MK4 0.4", "Voron 2.4 350 0.4", "Ender-3 V3 KE 0.4", "INDX 4T"];
+    let mut ids: Vec<String> = must.iter().filter_map(|m| all.iter().find(|p| p.id.contains(m))).map(|p| p.id.clone()).collect();
+    let mut seen = std::collections::HashSet::new();
+    ids.extend(all.iter().filter(|p| seen.insert(p.vendor.clone())).map(|p| p.id.clone()));
+    ids.sort();
+    ids.dedup();
+    let stl = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, cube(8.0));
+    let mut bad = vec![];
+    for id in &ids {
+        let s = Session::new(vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs")]);
+        let run = || -> slicenp_core::Result<Vec<String>> {
+            let p = &s.call("project.set", json!({"printer": id}))?["resolved"]["printer"];
+            let g = |k: &str| p[k].as_f64().unwrap();
+            let (lo, size) = ([g("bed_origin_x"), g("bed_origin_y"), 0.0], [g("bed_x"), g("bed_y"), g("printable_height")]);
+            s.call("model.load", json!({"name": "cube.stl", "data": stl}))?;
+            s.call("project.set", json!({"changes": [{"z": 4.0, "pause": true}]}))?;
+            let sum = s.call("slice.run", json!({}))?;
+            let mut e = vec![];
+            if sum["can_export"] != true || sum["manual_pauses"] != 1 {
+                e.push(format!("can_export {}, pauses {}", sum["can_export"], sum["manual_pauses"]));
+            }
+            let v = s.call("slice.preview", json!({}))?;
+            let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, v["end"].as_str().unwrap()).unwrap();
+            let xyz: Vec<f64> = raw.chunks(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64).collect();
+            assert!(xyz.len() > 300);
+            if let Some(q) = xyz.chunks(3).find(|q| (0..3).any(|k| q[k] < lo[k] - 0.01 || q[k] > lo[k] + size[k] + 0.01)) {
+                e.push(format!("move to {q:?} outside {lo:?} + {size:?}"));
+            }
+            let out = std::env::temp_dir().join(format!("slicenp-pack-{}.gcode", std::process::id()));
+            s.call("slice.export", json!({"path": out.to_str().unwrap()}))?;
+            let g = std::fs::read_to_string(&out)?;
+            std::fs::remove_file(&out)?;
+            let pause = p["machine_pause_gcode"].as_str().unwrap().lines().last().unwrap().to_string();
+            if !g.split_once("; PAUSE_PRINTING").is_some_and(|x| x.1.lines().take(8).any(|l| l == pause)) {
+                e.push(format!("no {pause:?} after the pause marker"));
+            }
+            Ok(e)
+        };
+        let e = run().unwrap_or_else(|e| vec![e.to_string()]);
+        bad.extend(e.into_iter().map(|e| format!("{id}: {e}")));
+    }
+    println!("{} printers sliced", ids.len());
+    bad.iter().for_each(|b| println!("{b}"));
+    assert!(bad.is_empty(), "{} problems", bad.len());
 }
