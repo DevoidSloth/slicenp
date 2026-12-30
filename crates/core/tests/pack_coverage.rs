@@ -200,7 +200,60 @@ fn cube(size: f64) -> String {
     out + "endsolid cube\n"
 }
 
-/// Slices a cube with a manual pause on one printer of every vendor.
+fn inside(poly: &[(f64, f64)], x: f64, y: f64) -> bool {
+    let n = poly.len();
+    (0..n).filter(|&i| {
+        let (a, b) = (poly[i], poly[(i + 1) % n]);
+        (a.1 > y) != (b.1 > y) && x < a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0)
+    }).count() % 2 == 1
+}
+
+/// First XY path in the sliced body that leaves the bed or enters its excluded area.
+/// Lines that come from the printer's own templates are skipped.
+fn off_limits(g: &str, p: &serde_json::Value) -> Option<String> {
+    let f = |k: &str| p[k].as_f64().unwrap();
+    let (x0, y0, w, h) = (f("bed_origin_x"), f("bed_origin_y"), f("bed_x"), f("bed_y"));
+    let round = p["bed_round"] == true;
+    let exclude: Vec<(f64, f64)> = p["bed_exclude_area"].as_str().unwrap().split(',').filter_map(|q| q.split_once('x')).filter_map(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?))).collect();
+    let bad = |x: f64, y: f64| {
+        let out = if round { ((x - x0 - w / 2.0) / (w / 2.0)).hypot((y - y0 - h / 2.0) / (h / 2.0)) > 1.0 + 1e-3 } else { x < x0 - 0.01 || x > x0 + w + 0.01 || y < y0 - 0.01 || y > y0 + h + 0.01 };
+        out || exclude.len() > 2 && inside(&exclude, x, y)
+    };
+    let is_move = |l: &str| ["G0 ", "G1 ", "G2 ", "G3 "].iter().any(|c| l.starts_with(c));
+    let own: Vec<&str> = ["before_layer_change_gcode", "layer_change_gcode", "machine_pause_gcode"]
+        .iter()
+        .flat_map(|k| p[*k].as_str().unwrap().lines())
+        .filter(|l| l.split(';').next().unwrap().contains(['X', 'Y']))
+        .map(|l| l.trim().split(['{', '[']).next().unwrap())
+        .filter(|l| is_move(l))
+        .collect();
+    let body = g.split_once("; MACHINE_START_GCODE_END").unwrap().1.split("; MACHINE_END_GCODE_START").next().unwrap();
+    let mut last: Option<(f64, f64)> = None;
+    let mut moves = 0;
+    for l in body.lines().filter(|l| is_move(l)) {
+        if own.iter().any(|o| l.starts_with(o)) {
+            last = None;
+            continue;
+        }
+        let word = |c: char| l.split(';').next().unwrap().split_whitespace().find_map(|t| t.strip_prefix(c)?.parse::<f64>().ok());
+        let (x, y) = match (word('X').or(last.map(|q| q.0)), word('Y').or(last.map(|q| q.1))) {
+            (Some(x), Some(y)) => (x, y),
+            (None, None) => continue,
+            _ => return Some(format!("{l:?} moves one axis from an unknown position")),
+        };
+        moves += 1;
+        let from = last.unwrap_or((x, y));
+        let n = ((x - from.0).hypot(y - from.1)).ceil().max(1.0) as usize;
+        if (0..=n).any(|i| bad(from.0 + (x - from.0) * i as f64 / n as f64, from.1 + (y - from.1) * i as f64 / n as f64)) {
+            return Some(format!("{l:?} from {from:?} leaves the usable bed"));
+        }
+        last = Some((x, y));
+    }
+    (moves < 100).then(|| format!("only {moves} moves found"))
+}
+
+/// Slices a cube with a manual pause on one printer of every vendor and one for
+/// every excluded bed area.
 #[test]
 fn printers_slice_end_to_end() {
     let Some(c) = catalog() else { return };
@@ -209,6 +262,14 @@ fn printers_slice_end_to_end() {
     let mut ids: Vec<String> = must.iter().filter_map(|m| all.iter().find(|p| p.id.contains(m))).map(|p| p.id.clone()).collect();
     let mut seen = std::collections::HashSet::new();
     ids.extend(all.iter().filter(|p| seen.insert(p.vendor.clone())).map(|p| p.id.clone()));
+    let mut areas = std::collections::HashSet::new();
+    let mut round = 0;
+    for r in &all {
+        let p = c.printer(&r.id).unwrap().settings;
+        if p.bed_exclude_area.matches('x').count() > 2 && areas.insert(p.bed_exclude_area.clone()) || p.bed_round && { round += 1; round <= 6 } {
+            ids.push(r.id.clone());
+        }
+    }
     ids.sort();
     ids.dedup();
     let stl = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, cube(8.0));
@@ -237,6 +298,7 @@ fn printers_slice_end_to_end() {
             s.call("slice.export", json!({"path": out.to_str().unwrap()}))?;
             let g = std::fs::read_to_string(&out)?;
             std::fs::remove_file(&out)?;
+            e.extend(off_limits(&g, p));
             let pause = p["machine_pause_gcode"].as_str().unwrap().lines().last().unwrap().to_string();
             if !g.split_once("; PAUSE_PRINTING").is_some_and(|x| x.1.lines().take(8).any(|l| l == pause)) {
                 e.push(format!("no {pause:?} after the pause marker"));
@@ -246,7 +308,7 @@ fn printers_slice_end_to_end() {
         let e = run().unwrap_or_else(|e| vec![e.to_string()]);
         bad.extend(e.into_iter().map(|e| format!("{id}: {e}")));
     }
-    println!("{} printers sliced", ids.len());
+    println!("{} printers sliced, {} excluded areas, {} problems", ids.len(), areas.len(), bad.len());
     bad.iter().for_each(|b| println!("{b}"));
     assert!(bad.is_empty(), "{} problems", bad.len());
 }
