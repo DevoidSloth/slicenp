@@ -1,15 +1,23 @@
 //! SliceNP core: non-planar slicing, toolpaths, G-code, and strength analysis.
 
+pub mod collide;
+pub mod estimate;
 pub mod field;
+pub mod gcode;
 pub mod geom;
 pub mod infill;
 pub mod materials;
 pub mod mesh;
 pub mod native;
+pub mod plan;
 pub mod profiles;
+pub mod render;
+pub mod session;
 pub mod settings;
 pub mod slice;
 pub mod startvars;
+pub mod strength;
+pub mod support;
 pub mod template;
 pub mod threemf;
 pub mod walls;

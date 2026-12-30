@@ -5,13 +5,10 @@ use std::path::{Path, PathBuf};
 
 const USAGE: &str = "Usage: slicenp packs build --from <profiles folder> --name <name> --license <id> --out <file.npack> [--source <url>]";
 
-/// Arguments after `packs`.
+/// Arguments after `packs build`.
 pub fn run(args: &[String]) -> Result<(), String> {
-    if args.first().map(String::as_str) != Some("build") {
-        return Err(USAGE.into());
-    }
     let (mut from, mut name, mut license, mut out, mut source) = (None, None, None, None, None);
-    let mut it = args[1..].iter();
+    let mut it = args.iter();
     while let Some(k) = it.next() {
         let slot = match k.as_str() {
             "--from" => &mut from,

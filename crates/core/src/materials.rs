@@ -30,7 +30,7 @@ macro_rules! mats {
     };
 }
 mats! {
-    "PLA" "PLA" [215,60,0] [80,100] 14.0 1.24 20.0 [2700,2350,50,30,27] 58 "";
+    "PLA" "PLA" [215,60,0] [80,100] 14.0 1.24 20.0 [2700,2200,50,27.5,26] 58 "";
     "PLA+" "PLA" [220,60,0] [70,100] 14.0 1.23 22.0 [2300,2050,46,32,27] 58 "";
     "PLA Tough" "PLA" [225,60,0] [60,100] 14.0 1.22 28.0 [2100,1900,42,32,26] 58 "";
     "PLA High Speed" "PLA" [225,60,0] [80,100] 21.0 1.24 22.0 [2600,2250,46,29,26] 57 "";
@@ -46,7 +46,7 @@ mats! {
     "PLA-CF" "PLA-CF" [225,60,0] [70,100] 12.0 1.28 35.0 [4600,2600,52,24,24] 57 "Abrasive. Use a hardened nozzle.";
     "PLA-GF" "PLA-GF" [225,60,0] [70,100] 12.0 1.33 32.0 [4000,2500,50,24,24] 57 "Abrasive. Use a hardened nozzle.";
     "PHA" "PHA" [205,45,0] [90,100] 8.0 1.25 40.0 [2000,1700,32,20,18] 50 "";
-    "PETG" "PETG" [245,75,0] [30,60] 10.0 1.27 20.0 [2000,1800,45,31,27] 78 "";
+    "PETG" "PETG" [245,75,0] [30,60] 10.0 1.27 20.0 [2000,1600,45,25,25] 78 "";
     "PETG High Flow" "PETG" [245,75,0] [40,80] 19.0 1.28 22.0 [2000,1750,42,27,25] 76 "";
     "PETG-CF" "PETG-CF" [255,75,0] [20,50] 9.0 1.25 38.0 [4000,2100,52,24,24] 76 "Abrasive. Use a hardened nozzle.";
     "PETG-GF" "PETG-GF" [255,75,0] [20,50] 9.0 1.36 34.0 [3500,2100,50,24,24] 76 "Abrasive. Use a hardened nozzle.";
@@ -54,10 +54,10 @@ mats! {
     "CPE" "CPE" [260,80,0] [10,40] 9.0 1.27 45.0 [1900,1700,45,32,27] 80 "";
     "PET-CF" "PET-CF" [285,80,45] [0,30] 8.0 1.29 70.0 [5300,2700,70,34,33] 140 "Dry before use. Hardened nozzle.";
     "PET-GF" "PET-GF" [285,80,45] [0,30] 8.0 1.4 60.0 [4600,2600,65,32,31] 130 "Dry before use. Hardened nozzle.";
-    "ABS" "ABS" [255,100,50] [0,30] 14.0 1.05 20.0 [2000,1800,37,24,21] 98 "Enclosure recommended.";
+    "ABS" "ABS" [255,100,50] [0,30] 14.0 1.05 20.0 [2000,1780,37,20,20] 98 "Enclosure recommended.";
     "ABS-GF" "ABS-GF" [260,100,55] [0,30] 12.0 1.08 32.0 [2900,2000,38,20,19] 99 "Enclosure and hardened nozzle.";
     "ABS-CF" "ABS-CF" [260,100,55] [0,30] 12.0 1.11 38.0 [3600,2000,42,20,19] 99 "Enclosure and hardened nozzle.";
-    "ASA" "ASA" [255,100,50] [5,35] 13.0 1.07 26.0 [2050,1850,38,25,22] 100 "UV stable. Enclosure recommended.";
+    "ASA" "ASA" [255,100,50] [5,35] 13.0 1.07 26.0 [2050,1800,38,21,21] 100 "UV stable. Enclosure recommended.";
     "ASA-CF" "ASA-CF" [265,100,55] [0,30] 11.0 1.1 40.0 [3700,2000,42,21,20] 100 "Enclosure and hardened nozzle.";
     "ASA-GF" "ASA-GF" [265,100,55] [0,30] 11.0 1.15 36.0 [3000,2000,40,21,20] 100 "Enclosure and hardened nozzle.";
     "ASA Lightweight" "ASA-AERO" [260,95,50] [0,30] 6.0 0.65 55.0 [900,750,14,8,8] 95 "Foams with temperature.";
@@ -67,11 +67,11 @@ mats! {
     "PC-ABS" "PC-ABS" [275,105,55] [0,25] 11.0 1.13 38.0 [2100,1900,48,30,27] 108 "Enclosure recommended.";
     "PC-PBT" "PC-PBT" [275,105,55] [0,25] 10.0 1.2 50.0 [2000,1850,46,31,27] 110 "Enclosure recommended.";
     "PC-CF" "PC-CF" [290,110,65] [0,20] 9.0 1.24 60.0 [4600,2400,68,32,31] 115 "Hot chamber and hardened nozzle.";
-    "PC-FR" "PC" [280,110,60] [0,20] 10.0 1.22 45.0 [2300,2100,58,35,32] 108 "Flame retardant grade.";
+    "PC-FR" "PC" [280,110,60] [0,20] 10.0 1.22 45.0 [2300,1600,58,20,24] 108 "Flame retardant grade.";
     "PA6" "PA" [275,95,50] [0,20] 9.0 1.14 50.0 [2300,2000,60,42,36] 70 "Very hygroscopic. Dry before use.";
     "PA12" "PA" [260,90,45] [0,20] 9.0 1.02 60.0 [1400,1300,44,35,28] 60 "Dry before use.";
     "PA6-CF" "PA6-CF" [285,95,50] [0,20] 8.0 1.17 75.0 [5500,2500,95,42,40] 180 "Dry before use. Hardened nozzle.";
-    "PA6-GF" "PA6-GF" [285,95,50] [0,20] 8.0 1.22 65.0 [4200,2400,80,40,38] 175 "Dry before use. Hardened nozzle.";
+    "PA6-GF" "PA6-GF" [285,95,50] [0,20] 8.0 1.22 65.0 [4200,2050,80,29,32] 175 "Dry before use. Hardened nozzle.";
     "PA12-CF" "PA12-CF" [275,95,50] [0,20] 8.0 1.07 85.0 [4500,1900,72,38,34] 150 "Dry before use. Hardened nozzle.";
     "PAHT-CF" "PAHT-CF" [290,100,55] [0,20] 8.0 1.06 95.0 [4200,2000,85,42,38] 185 "Dry before use. Hardened nozzle.";
     "PPA-CF" "PPA-CF" [300,110,60] [0,15] 7.0 1.17 120.0 [8000,3200,120,46,44] 200 "Dry before use. Hardened nozzle.";
@@ -96,11 +96,11 @@ mats! {
     "PVA" "PVA" [215,55,0] [60,100] 5.0 1.23 70.0 [2200,1500,40,15,15] 55 "Water soluble support. Dry before use.";
     "BVOH" "BVOH" [215,60,0] [60,100] 6.0 1.14 95.0 [2000,1500,35,16,15] 58 "Water soluble support. Dry before use.";
     "PPS" "PPS" [320,115,80] [0,10] 6.0 1.35 130.0 [3000,2300,65,28,28] 210 "High-temperature printer required.";
-    "PPS-CF" "PPS-CF" [325,115,80] [0,10] 6.0 1.3 160.0 [8500,3000,95,32,32] 230 "High-temperature printer required. Hardened nozzle.";
+    "PPS-CF" "PPS-CF" [325,115,80] [0,10] 6.0 1.3 160.0 [8500,2980,95,27,30] 230 "High-temperature printer required. Hardened nozzle.";
     "PSU" "PSU" [370,150,100] [0,10] 5.0 1.24 200.0 [2400,2100,68,38,36] 187 "High-temperature printer required.";
     "PPSU" "PPSU" [380,160,110] [0,10] 5.0 1.29 260.0 [2300,2050,68,40,37] 220 "High-temperature printer required.";
     "PEI 1010" "PEI" [390,170,120] [0,10] 5.0 1.27 220.0 [2900,2400,90,42,42] 217 "High-temperature printer required.";
-    "PEI 9085" "PEI" [370,155,110] [0,10] 5.0 1.34 230.0 [2300,2050,72,42,39] 186 "High-temperature printer required.";
+    "PEI 9085" "PEI" [370,155,110] [0,10] 5.0 1.34 230.0 [2300,1950,72,25,32] 186 "High-temperature printer required.";
     "PEEK" "PEEK" [420,150,120] [0,10] 4.5 1.3 500.0 [3600,2900,95,45,45] 143 "High-temperature printer required.";
     "PEEK-CF" "PEEK-CF" [425,150,120] [0,10] 4.5 1.39 650.0 [9000,3600,135,46,46] 143 "High-temperature printer required. Hardened nozzle.";
     "PEKK" "PEKK" [375,140,100] [0,10] 5.0 1.29 480.0 [3100,2700,90,50,48] 160 "High-temperature printer required.";
