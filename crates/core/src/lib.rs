@@ -10,6 +10,7 @@ pub mod profiles;
 pub mod settings;
 pub mod slice;
 pub mod template;
+pub mod threemf;
 pub mod walls;
 
 #[derive(Debug, thiserror::Error)]
