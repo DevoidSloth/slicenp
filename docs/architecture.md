@@ -81,6 +81,7 @@ Lengths mm, angles degrees, forces N, stresses MPa. Slots are 1-based. Binary ar
 `Pick = {face: "+x"|"-x"|"+y"|"-y"|"+z"|"-z"} | {box: {min: [..], max: [..]}} | {sphere: {center: [..], radius}}`
 selects surface voxels, in plate coordinates.
 
-`StrengthReport = {safety_factor, failure_mode: "tension across layers"|"interlayer shear"|"in-plane", critical_point: [x,y,z],
- max_displacement, max_von_mises, mass_g, voxel, elements, iterations, converged, hint,
+`StrengthReport = {safety_factor, failure_mode: "tension across layers"|"interlayer shear"|"in-plane",
+ failure_region: "shell"|"infill", critical_point: [x,y,z],
+ max_displacement, max_von_mises, mass_g, voxel, elements, iterations, converged, hint, warnings: [str],
  cloud: {count, positions: b64 f32 xyz, utilization: b64 f32, displacement: b64 f32 xyz}}`

@@ -351,7 +351,9 @@ fn main() {
             continue;
         }
         let l: Law = std::array::from_fn(|k| fit(&v.iter().map(|x| (x.0, x.1[k])).collect::<Vec<_>>()));
-        println!("    {:24}{}", format!("\"{p}\""), l.map(|(c, n, _)| format!("({c:.3}, {n:.2})")).join(", ") + ";");
+        let of: Vec<f64> = rows.iter().filter(|r| r.case.shape == "planar" && r.case.pattern == p && r.converged).map(|r| r.rho * 100.0 / r.case.density).collect();
+        let fill = of.iter().sum::<f64>() / of.len() as f64;
+        println!("    {:24}{fill:.2}, {}", format!("\"{p}\""), l.map(|(c, n, _)| format!("({c:.3}, {n:.2})")).join(", ") + ";");
         println!("    // largest fit error: {}", l.map(|x| format!("{:.0}%", x.2 * 100.0)).join(", "));
         laws.insert(p, l);
     }

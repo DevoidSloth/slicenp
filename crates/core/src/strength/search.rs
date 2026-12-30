@@ -343,17 +343,19 @@ pub fn optimize(setup: Setup, p: &OptimizeParams, ctl: &Control) -> Result<Optim
 
     // Settings: for each wall count spend the whole budget on infill, then vary the pattern.
     let phases_of = |l: &Layout| coarse.vox.cols.phases(&l.shell);
-    let limit = coarse.mass_of(&phases_of(&base_layout), base_layout.density) * (1.0 + budget);
+    let limit = coarse.mass_of(&phases_of(&base_layout), base_layout.deposited()) * (1.0 + budget);
     let with = |walls: i64, density: f64, pattern: &str| {
         let mut q = process.clone();
         (q.wall_loops, q.sparse_infill_density, q.sparse_infill_pattern) = (walls, density, pattern.into());
         q
     };
+    // Density setting that prints a given volume fraction. Only 100 means solid.
+    let setting_for = |fraction: f64, pattern: &str| (fraction / infill_law(pattern).fill * 100.0).floor().min(95.0);
     let mut plans: Vec<Process> = vec![];
     for walls in (process.wall_loops - 1).max(1)..=process.wall_loops + 4 {
         let ph = phases_of(&Layout::new(&with(walls, 0.0, "gyroid"), setup.printer));
         let (empty, full) = (coarse.mass_of(&ph, 0.0), coarse.mass_of(&ph, 1.0));
-        let d = if full <= limit { 100.0 } else { ((limit - empty) / (full - empty) * 100.0).floor() };
+        let d = if full <= limit { 100.0 } else { setting_for((limit - empty) / (full - empty), &process.sparse_infill_pattern) };
         if d >= process.sparse_infill_density.min(8.0) {
             plans.push(with(walls, d, &process.sparse_infill_pattern));
         }
@@ -378,13 +380,13 @@ pub fn optimize(setup: Setup, p: &OptimizeParams, ctl: &Control) -> Result<Optim
         c.step((i + 1) as f64 / steps);
     }
     if let Some((q, ..)) = &chosen {
-        let (q, d) = (q.clone(), q.sparse_infill_density / 100.0);
+        let (q, d) = (q.clone(), infill_law(&q.sparse_infill_pattern).deposited(q.sparse_infill_density / 100.0));
         if d < 0.99 {
             // Best estimated stiffness-and-strength in each direction at this density.
             let mut names: Vec<&str> = vec![];
             for k in 0..3 {
                 let value = |l: &InfillLaw| {
-                    let f = Phase::infill(setup.filament, l.pattern, d);
+                    let f = Phase::infill(setup.filament, l.pattern, d / l.fill);
                     [f.s_xy * f.e_xy, f.s_z * f.e_z, f.s_shear * f.g_z][k]
                 };
                 let best = INFILL_LAWS.iter().fold(&INFILL_LAWS[0], |b, l| if value(l) > value(b) { l } else { b });
@@ -393,7 +395,7 @@ pub fn optimize(setup: Setup, p: &OptimizeParams, ctl: &Control) -> Result<Optim
                 }
             }
             for n in names {
-                try_plan(with(q.wall_loops, q.sparse_infill_density, n), &mut chosen)?;
+                try_plan(with(q.wall_loops, setting_for(d, n), n), &mut chosen)?;
             }
         }
     }

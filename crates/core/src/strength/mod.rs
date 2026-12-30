@@ -221,6 +221,12 @@ impl Layout {
     }
 }
 
+impl Layout {
+    fn deposited(&self) -> f64 {
+        infill_law(&self.pattern).deposited(self.density)
+    }
+}
+
 fn build_field(s: &Setup, spec: &FieldSpec) -> Field {
     let p = s.process;
     Field::build(spec, s.mesh, &s.printer.tool(), p.np_base_height, p.np_cap_height, p.np_shell_layers.max(1) as usize, p.layer_height)
@@ -372,6 +378,7 @@ impl<'a> Model<'a> {
     fn new(setup: Setup<'a>, case: &LoadCase, target: f64) -> Result<Model<'a>> {
         Ok(Model { setup, vox: Voxels::new(setup.mesh, case, target)? })
     }
+    /// `density` is the printed volume fraction of the infill.
     fn mass_of(&self, phases: &[[f32; 2]], density: f64) -> f64 {
         let v: f64 = phases.iter().map(|p| p[0] as f64 * (p[1] as f64 + (1.0 - p[1] as f64) * density)).sum();
         v * self.vox.cell_volume() * self.setup.filament.filament_density / 1000.0
@@ -381,7 +388,7 @@ impl<'a> Model<'a> {
         ctl.check()?;
         let (v, h) = (&self.vox, self.vox.cols.h);
         let phases = v.cols.phases(&layout.shell);
-        let mass_g = self.mass_of(&phases, layout.density);
+        let mass_g = self.mass_of(&phases, layout.deposited());
         let law = [Phase::solid(self.setup.filament), Phase::infill(self.setup.filament, &layout.pattern, layout.density)];
         let void = law[1].e_xy.min(law[1].e_z).min(law[1].g_z) < VOID * law[0].e_xy;
         let filler = Phase {
