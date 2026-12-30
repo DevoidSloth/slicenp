@@ -12,6 +12,7 @@ import { LayerRail } from "./ui/LayerRail";
 import { LeftPanel } from "./ui/LeftPanel";
 import { PlatePanel } from "./ui/PlatePanel";
 import { PlateView } from "./ui/PlateView";
+import { PresetsDialog } from "./ui/Presets";
 import { ResultPanel } from "./ui/ResultPanel";
 import { StrengthPanel } from "./ui/StrengthPanel";
 
@@ -197,7 +198,7 @@ function useShortcuts(view: React.RefObject<Viewport | null>, help: () => void) 
 }
 
 export function App() {
-  const { boot, bootError, tab, mode, theme, toasts } = useStore();
+  const { boot, bootError, tab, mode, theme, toasts, managingPresets } = useStore();
   const view = useRef<Viewport | null>(null);
   const [range, setRange] = useState<Range | null>(null);
   const [help, setHelp] = useState(false);
@@ -263,6 +264,7 @@ export function App() {
           </div>
         ))}
       </div>
+      {managingPresets && <PresetsDialog onClose={() => useStore.setState({ managingPresets: false })} />}
       {calibrating && <CalibrationDialog onClose={() => setCalibrating(false)} />}
       {help && <Shortcuts onClose={() => setHelp(false)} />}
     </div>

@@ -50,9 +50,9 @@ export function CalibrationDialog({ onClose }: { onClose: () => void }) {
             </label>
           ))}
         </div>
-        {parts > 0 && <p className="notice">This removes everything on the plate. Save the project first if you need it.</p>}
+        {parts > 0 && <p className="hint">Your plate and settings are set aside. They come back when you finish the test.</p>}
         <button type="submit" className="button strong" disabled={working || bad}>
-          {working ? "Creating" : parts ? "Replace plate with test print" : "Create test print"}
+          {working ? "Creating" : "Create test print"}
         </button>
       </form>
     </Dialog>

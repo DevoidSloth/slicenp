@@ -2,6 +2,7 @@
 
 pub mod calibrate;
 pub mod collide;
+pub mod cut;
 pub mod estimate;
 pub mod field;
 pub mod gcode;
@@ -23,6 +24,7 @@ pub mod strength;
 pub mod support;
 pub mod template;
 pub mod threemf;
+pub mod user;
 pub mod walls;
 
 #[derive(Debug, thiserror::Error)]

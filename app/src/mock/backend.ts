@@ -40,7 +40,9 @@ const project: Omit<Project, "resolved" | "objects"> = {
   filaments: ["native/filament/PLA"],
   overrides: { printer: {}, process: {}, filaments: [{}] },
   changes: [],
+  calibrating: false,
 };
+let aside: Item[] = [];
 
 function resolved() {
   const o = project.overrides;
@@ -186,7 +188,16 @@ const methods: Record<string, (p: any) => unknown> = {
   "catalog.processes": () => catalog.processes,
   "catalog.packs": () => [],
   "settings.defs": () => ({ ...catalog.defs, local: ["enable_support", "wall_loops", "sparse_infill_density", "sparse_infill_pattern", "top_shell_layers", "seam_position", "fuzzy_skin"] }),
+  "preset.list": () => [],
+  "preset.sources": () => [{ name: "OrcaSlicer", path: "C:/Users/me/AppData/Roaming/OrcaSlicer/user", files: 12 }],
+  "calibration.end": () => {
+    if (project.calibrating) items = aside;
+    project.calibrating = false;
+    return snapshot();
+  },
   "calibration.create": () => {
+    if (!project.calibrating) aside = items;
+    project.calibrating = true;
     items = [];
     add("Temperature tower", knob, meshOf(knob), [128, 128]);
     return { ...snapshot(), guide: "Each section is 5 °C cooler than the one below, starting at 230 °C. Use the temperature of the cleanest section." };
