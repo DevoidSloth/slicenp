@@ -38,7 +38,7 @@ feed the strength model (`INFILL_LAWS` in `crates/core/src/strength/material.rs`
 Quarter cubic scored about 10% above cubic. We found no measured data for it, so it is an
 option for the optimizer rather than a default.
 
-A "Strong non-planar" preset that uses waves gets **no strength from its infill** that a
+The "Wave layers" preset gets **no strength from its infill** that a
 flat print would not have. Any benefit has to come from how layers in the walls lie
 relative to the load, which `strength.analyze` and `strength.sweep` evaluate per part.
 

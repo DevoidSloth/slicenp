@@ -159,7 +159,10 @@ function analyze(lc: LoadCase): StrengthReport {
       }
     }
   const peak = util.reduce((m, v, i) => (v > util[m] ? i : m), 0);
-  const factor = 1 / util[peak];
+  // The same number the sweep and the optimizer report.
+  const scale = 1 / (util[peak] * sf);
+  util.forEach((v, i) => (util[i] = v * scale));
+  const factor = sf;
   return {
     safety_factor: factor,
     failure_mode: "tension across layers",

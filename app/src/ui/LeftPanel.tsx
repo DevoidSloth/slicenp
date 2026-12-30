@@ -12,13 +12,13 @@ import { SavePreset } from "./Presets";
 const STRENGTH: { name: string; detail: string; values: Record<string, Value> | null }[] = [
   { name: "Light", detail: "2 walls, 10% infill. For display pieces.", values: { wall_loops: 2, sparse_infill_density: 10 } },
   { name: "Standard", detail: "As the quality preset sets it.", values: null },
-  { name: "Strong", detail: "5 walls, 25% infill. For brackets and clips.", values: { wall_loops: 5, sparse_infill_density: 25 } },
-  { name: "Maximum", detail: "8 walls, 50% infill. Slow and heavy.", values: { wall_loops: 8, sparse_infill_density: 50 } },
+  { name: "Strong", detail: "5 walls, 25% cubic infill. For brackets and clips.", values: { wall_loops: 5, sparse_infill_density: 25, sparse_infill_pattern: "cubic" } },
+  { name: "Maximum", detail: "8 walls, 50% cubic infill. Slow and heavy.", values: { wall_loops: 8, sparse_infill_density: 50, sparse_infill_pattern: "cubic" } },
 ];
 
 function StrengthSteps() {
   const { overrides, resolved } = useStore((s) => s.project);
-  const own = ["wall_loops", "sparse_infill_density"].filter((k) => k in overrides.process);
+  const own = ["wall_loops", "sparse_infill_density", "sparse_infill_pattern"].filter((k) => k in overrides.process);
   const at = own.length ? STRENGTH.findIndex((x) => x.values && Object.entries(x.values).every(([k, v]) => resolved.process[k] === v)) : 1;
   const step = STRENGTH[at];
   return (
@@ -33,7 +33,7 @@ function StrengthSteps() {
         value={at < 0 ? 1 : at}
         data-custom={at < 0 ? "" : undefined}
         aria-valuetext={step?.name ?? "Custom"}
-        onChange={(e) => void setValues("process", 0, STRENGTH[+e.target.value].values ?? { wall_loops: undefined, sparse_infill_density: undefined })}
+        onChange={(e) => void setValues("process", 0, { wall_loops: undefined, sparse_infill_density: undefined, sparse_infill_pattern: undefined, ...STRENGTH[+e.target.value].values })}
       />
       <div className="steps" aria-hidden="true">
         {STRENGTH.map((x, i) => (
@@ -42,7 +42,7 @@ function StrengthSteps() {
           </span>
         ))}
       </div>
-      <p className="hint">{step ? step.detail : `Custom: ${resolved.process.wall_loops} walls, ${resolved.process.sparse_infill_density}% infill.`}</p>
+      <p className="hint">{step ? step.detail : `Custom: ${resolved.process.wall_loops} walls, ${resolved.process.sparse_infill_density}% ${resolved.process.sparse_infill_pattern} infill.`}</p>
     </div>
   );
 }

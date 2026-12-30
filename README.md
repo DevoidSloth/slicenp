@@ -23,7 +23,8 @@ Extrusion follows the local layer thickness, so the deposited volume matches the
 
 **Strength**
 
-- Finite element analysis with separate strength in and across layers
+- Finite element analysis with separate strength in and across layers, and infill data from our own
+  [simulation study](docs/infill-study.md) of 22 patterns
 - Sweep of layer angles and directions for your loads
 - Optimizer for layer shape, walls and infill at a similar weight
 - Results are predictions from typical material data, not measurements. Test anything that matters
@@ -48,8 +49,9 @@ Extrusion follows the local layer thickness, so the deposited volume matches the
 3. Watch the first curved layers with a hand near the power switch.
 
 Stock toolheads allow little slope on wide parts: about 5 to 9 degrees was measured on a Bambu Lab A1. Steep
-layers need a longer nozzle. Small tilts also add little strength; turning the part often helps more. The
-optimizer says so when that is the case.
+layers need a longer nozzle. Curved layers mainly improve surfaces. They rarely make parts stronger: in our simulations waves
+added no useful infill strength and small tilts a few percent. Walls and part orientation matter far more. The
+optimizer recommends flat layers unless a curve gains more than 3%.
 
 ## Install
 
@@ -107,6 +109,7 @@ If you distribute the pack, the AGPL applies to it. Delete the file to remove it
 
 - [Architecture and API](docs/architecture.md)
 - [Research behind the defaults](docs/research.md)
+- [Infill study on flat and curved layers](docs/infill-study.md)
 - [Bambu Lab file format notes](docs/bambu-format.md)
 
 ## Development
