@@ -54,6 +54,8 @@ export interface PresetSource {
 export interface ImportReport {
   imported: string[];
   skipped: { file: string; reason: string }[];
+  /** Parents that were missing and what stands in for them. */
+  notes: string[];
 }
 export interface PackRef {
   id: string;

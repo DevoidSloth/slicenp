@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CircleHelp, FlaskConical, FolderOpen, Moon, Redo2, Save, SunMedium, SunMoon, Undo2, X } from "lucide-react";
+import { CircleHelp, FilePlus, FlaskConical, FolderOpen, Moon, Redo2, Save, SunMedium, SunMoon, Undo2, X } from "lucide-react";
 import type { Level, Vec3 } from "./api/types";
 import { onFiles, pickModels, pickProject, pickSaveProject } from "./api/files";
-import { arrange, cancel, dismiss, duplicate, editLoads, loadModels, openProject, orient, redo, remove, saveProject, select, setMode, setTab, setTheme, setTool, setTransform, slice, start, undo, useStore, type Tab, type Theme } from "./store";
+import { arrange, cancel, dismiss, duplicate, editLoads, loadModels, native, newProject, openProject, orient, redo, remove, saveProject, select, setMode, setTab, setTheme, setTool, setTransform, slice, start, undo, useStore, type Tab, type Theme } from "./store";
 import type { Range } from "./three/Beads";
 import type { Viewport } from "./three/Viewport";
 import { CalibrationDialog } from "./ui/Calibration";
@@ -49,7 +49,7 @@ const THEMES: Record<Theme, [Theme, typeof Moon, string]> = {
   dark: ["system", Moon, "Dark theme"],
 };
 
-function TopBar({ onHelp, onCalibrate }: { onHelp: () => void; onCalibrate: () => void }) {
+function TopBar({ onHelp, onCalibrate, onNew }: { onNew: () => void; onHelp: () => void; onCalibrate: () => void }) {
   const { tab, mode, theme, undo: u, redo: r, busy } = useStore();
   const [next, Icon, name] = THEMES[theme];
   return (
@@ -59,6 +59,9 @@ function TopBar({ onHelp, onCalibrate }: { onHelp: () => void; onCalibrate: () =
         <button type="button" className="button" disabled={!!busy} onClick={() => void openModels()}>
           Open model
         </button>
+        <IconButton label="New project" keys={native ? CTRL + "N" : undefined} disabled={!!busy} onClick={onNew}>
+          <FilePlus size={16} />
+        </IconButton>
         <IconButton label="Open project" disabled={!!busy} onClick={() => void openSaved()}>
           <FolderOpen size={16} />
         </IconButton>
@@ -104,6 +107,7 @@ function TopBar({ onHelp, onCalibrate }: { onHelp: () => void; onCalibrate: () =
 
 const KEYS: [string, string][] = [
   [CTRL + "O", "Open model"],
+  ...(native ? [[CTRL + "N", "New project"] as [string, string]] : []),
   [CTRL + "S", "Save project"],
   [CTRL + "Enter", "Slice"],
   [CTRL + "F", "Search settings"],
@@ -112,6 +116,7 @@ const KEYS: [string, string][] = [
   [mac ? "⇧⌘Z" : "Ctrl+Y", "Redo"],
   ["V, M, R, S", "Select, move, rotate, scale"],
   ["F", "Lay a face on the plate"],
+  ["C", "Cut in two"],
   ["P", "Paint colors, supports and seams"],
   ["A", "Arrange all parts"],
   ["O", "Auto orient the selected part"],
@@ -137,7 +142,35 @@ function Shortcuts({ onClose }: { onClose: () => void }) {
   );
 }
 
-function useShortcuts(view: React.RefObject<Viewport | null>, help: () => void) {
+/** Asks before the parts on the plate are thrown away. */
+function NewProject({ onClose }: { onClose: () => void }) {
+  const n = useStore((s) => s.project.objects.length);
+  return (
+    <Dialog title="Start a new project?" onClose={onClose}>
+      <div className="form">
+        <p>This removes the {n === 1 ? "part" : `${n} parts`} on the plate, with color changes and loads. Printer, filaments and quality stay.</p>
+        <p className="hint">Save the project first if you want to keep it.</p>
+        <div className="form-foot">
+          <button type="button" className="button" onClick={onClose}>
+            Keep working
+          </button>
+          <button
+            type="button"
+            className="button strong"
+            onClick={() => {
+              onClose();
+              void newProject();
+            }}
+          >
+            New project
+          </button>
+        </div>
+      </div>
+    </Dialog>
+  );
+}
+
+function useShortcuts(view: React.RefObject<Viewport | null>, help: () => void, fresh: () => void) {
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       const s = useStore.getState();
@@ -156,6 +189,7 @@ function useShortcuts(view: React.RefObject<Viewport | null>, help: () => void) 
         if (k === "o") return run(openModels);
         if (k === "f") return run(() => document.getElementById("settings-search")?.focus());
         if (typing || s.busy) return;
+        if (k === "n") return run(fresh);
         if (k === "z") return run(e.shiftKey ? redo : undo);
         if (k === "y") return run(redo);
         if (k === "d" && s.selected !== null) return run(() => duplicate(s.selected!));
@@ -180,7 +214,7 @@ function useShortcuts(view: React.RefObject<Viewport | null>, help: () => void) 
         return run(() => useStore.setState({ move: Math.max(1, Math.min(s.move, s.moves) + arrow[0] * (e.shiftKey ? 20 : 1)) }));
       }
       if (s.tab !== "prepare" || s.busy) return;
-      const tool = ({ v: "select", m: "move", r: "rotate", s: "scale", f: "face", p: "paint" } as const)[k];
+      const tool = ({ v: "select", m: "move", r: "rotate", s: "scale", f: "face", c: "cut", p: "paint" } as const)[k];
       if (tool && s.project.objects.length) return run(() => setTool(tool));
       if (k === "a" && s.project.objects.length) return run(arrange);
       const o = s.project.objects.find((x) => x.id === s.selected);
@@ -194,7 +228,7 @@ function useShortcuts(view: React.RefObject<Viewport | null>, help: () => void) 
     };
     addEventListener("keydown", key);
     return () => removeEventListener("keydown", key);
-  }, [view, help]);
+  }, [view, help, fresh]);
 }
 
 export function App() {
@@ -203,12 +237,17 @@ export function App() {
   const [range, setRange] = useState<Range | null>(null);
   const [help, setHelp] = useState(false);
   const [calibrating, setCalibrating] = useState(false);
+  const [asking, setAsking] = useState(false);
   const [dropping, setDropping] = useState(false);
   const openHelp = useCallback(() => setHelp(true), []);
   const look = useCallback((p: Vec3) => view.current?.lookAt(p), []);
   const thumbnail = useCallback(() => view.current?.thumbnail(512), []);
   const showHeight = useCallback((z: number | null) => view.current?.showHeight(useStore.getState().tab === "prepare" ? z : null), []);
-  useShortcuts(view, openHelp);
+  const fresh = useCallback(() => {
+    if (useStore.getState().project.objects.length) setAsking(true);
+    else void newProject();
+  }, []);
+  useShortcuts(view, openHelp, fresh);
 
   useEffect(() => {
     if (useStore.getState().transport === null) void start();
@@ -247,7 +286,7 @@ export function App() {
     );
   return (
     <div className="app" data-tab={tab} data-mode={mode}>
-      <TopBar onHelp={openHelp} onCalibrate={() => setCalibrating(true)} />
+      <TopBar onNew={fresh} onHelp={openHelp} onCalibrate={() => setCalibrating(true)} />
       <LeftPanel />
       <PlateView view={view} onRange={setRange} dropping={dropping} />
       {tab === "prepare" && mode !== "simple" && <PlatePanel />}
@@ -266,6 +305,7 @@ export function App() {
       </div>
       {managingPresets && <PresetsDialog onClose={() => useStore.setState({ managingPresets: false })} />}
       {calibrating && <CalibrationDialog onClose={() => setCalibrating(false)} />}
+      {asking && <NewProject onClose={() => setAsking(false)} />}
       {help && <Shortcuts onClose={() => setHelp(false)} />}
     </div>
   );

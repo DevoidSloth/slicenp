@@ -573,6 +573,14 @@ impl Session {
                 Ok(json!({"path": path}))
             }
             "settings.defs" => Ok(json!({"local": region::local_keys(), "process": Process::defs(), "filament": Filament::defs(), "printer": Printer::defs()})),
+            "project.new" => {
+                self.end_calibration()?;
+                let mut st = lock(&self.state).clone();
+                (st.items, st.changes, st.case, st.output) = (vec![], vec![], None, None);
+                let r = self.project(&st)?;
+                *lock(&self.state) = st;
+                Ok(r)
+            }
             "project.get" => self.project(&lock(&self.state).clone()),
             "project.set" => self.set(&p),
             "project.save" => self.save(&arg::<String>(&p, "path")?),
@@ -653,7 +661,7 @@ impl Session {
                 self.edit(|st| {
                     let i = find(st, k)?.clone();
                     if !i.mods.is_empty() {
-                        return Err(bad("Remove the modifiers and painted areas of this object before cutting it."));
+                        return Err(bad("Remove the modifiers and the painted supports or seams of this object before cutting it. Painted colors can stay."));
                     }
                     let (a, b) = crate::cut::cut(&i.world(), point, normal.unwrap_or([0.0, 0.0, 1.0]))?;
                     st.items.retain(|x| x.id != k);
@@ -1180,6 +1188,10 @@ mod tests {
         let t = Session::new(vec![]);
         let q = t.call("project.open", json!({"path": f})).unwrap();
         assert_eq!(q["overrides"]["process"]["np_mode"], "wave");
+        let e = Session::new(vec![]);
+        e.call("project.open", json!({"path": f})).unwrap();
+        let e = e.call("project.new", json!({})).unwrap();
+        assert_eq!((e["objects"].as_array().unwrap().len(), e["overrides"]["process"]["np_mode"].as_str()), (0, Some("wave")));
         assert_eq!(q["objects"][0]["info"]["triangles"], 12);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -217,6 +217,16 @@ const methods: Record<string, (p: any) => unknown> = {
     return snapshot();
   },
   "project.save": (p) => ({ path: p.path }),
+  "project.new": () => {
+    items = [];
+    project.changes = [];
+    project.calibrating = false;
+    result = null;
+    return snapshot();
+  },
+  "model.cut": () => {
+    throw new Error("Sample data cannot be cut. Run the engine to use this tool.");
+  },
   "project.open": snapshot,
   "model.load": (p) => {
     const name = String(p.name ?? p.path).split(/[\\/]/).pop()!;

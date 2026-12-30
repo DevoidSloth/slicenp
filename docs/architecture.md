@@ -45,6 +45,7 @@ Lengths mm, angles degrees, forces N, stresses MPa. Slots are 1-based. Binary ar
 | `catalog.filaments` | `{printer}` | `[{id, name, kind, source, note, default}]` |
 | `catalog.processes` | `{printer}` | same shape; `kind` is the layer height |
 | `catalog.packs` | | `[{id, name, source, license, vendors}]` |
+| `project.new` | | empties the plate; keeps printer, filaments and quality |
 | `preset.list` | | the user's own presets: `[{id, kind, name, base, values}]`; ids start with `user/` and work wherever a preset id does |
 | `preset.save` | `{kind: printer\|filament\|process, name, slot?, overwrite?}` | stores the current preset plus its overrides and switches the project to it |
 | `preset.delete` | `{id}` | the project keeps the values as overrides |
