@@ -101,7 +101,19 @@ export function ColorsPanel() {
         ))}
       </ul>
       {!project.changes.length && <p className="hint">Point at the layer rail on the right and press the plus button to change filament or pause at that height.</p>}
-      {(swaps.n > 0 || !swaps.exact) && (
+      {!swaps.exact && process.manual_change_scope === "layer" && (
+        <div className="notice" data-kind="warn">
+          <TriangleAlert size={14} />
+          <span>
+            Some layers need more than one filament, and swaps are only allowed between layers.
+            <button type="button" className="link" onClick={() => void setValues("process", 0, { manual_change_scope: "any" })}>
+              Allow swaps inside layers
+            </button>{" "}
+            This can mean hundreds of stops.
+          </span>
+        </div>
+      )}
+      {(swaps.exact ? swaps.n > 0 : process.manual_change_scope !== "layer") && (
         <p className="swaps">
           {swaps.exact ? `The printer will stop ${plural(swaps.n, "time")} and wait for you.` : "Parts share layers in different colors. Slice to count the swaps."}
         </p>
