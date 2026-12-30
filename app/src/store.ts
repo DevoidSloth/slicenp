@@ -11,7 +11,7 @@ import type {
 } from "./api/types";
 
 export type Tab = "prepare" | "preview" | "strength";
-export type Tool = "select" | "move" | "rotate" | "scale" | "face" | "paint";
+export type Tool = "select" | "move" | "rotate" | "scale" | "face" | "cut" | "paint";
 export type Theme = "system" | "light" | "dark";
 export type ColorBy = "feature" | "speed" | "height" | "slot" | "thickness";
 export type ModelId = Model["id"];
@@ -35,6 +35,17 @@ export interface Load extends Fixture {
   anchor: Vec3;
   force: Vec3;
 }
+/** The plane of the cut tool. */
+export interface Cut {
+  /** Height as a fraction of the part, so it fits whichever part is selected. */
+  at: number;
+  /** Where a tilted plane passes through, from the middle of the part. */
+  offset: [number, number];
+  tilt: number;
+  turn: number;
+  keep: "both" | "lower" | "upper";
+}
+const CUT: Cut = { at: 0.5, offset: [0, 0], tilt: 0, turn: 0, keep: "both" };
 interface Busy {
   kind: "slice" | "analyze" | "sweep" | "optimize" | "load";
   title: string;
@@ -94,6 +105,7 @@ interface State {
   /** How to read the calibration print on the plate. */
   guide: string;
   managingPresets: boolean;
+  cut: Cut;
   brush: number;
   undo: Step[];
   redo: Step[];
@@ -156,6 +168,7 @@ export const useStore = create<State>(() => ({
   activeModifier: null,
   guide: "",
   managingPresets: false,
+  cut: CUT,
   brush: 3,
   undo: [],
   redo: [],
@@ -217,8 +230,8 @@ export function setTheme(theme: Theme) {
 export function setTab(tab: Tab) {
   set({ tab, picking: null });
 }
-export const setTool = (tool: Tool) => set({ tool });
-export const select = (id: ModelId | null) => set((s) => ({ selected: id, activeModifier: id === s.selected ? s.activeModifier : null }));
+export const setTool = (tool: Tool) => set((s) => ({ tool, cut: tool === "cut" && s.tool !== "cut" ? CUT : s.cut }));
+export const select = (id: ModelId | null) => set((s) => ({ selected: id, activeModifier: id === s.selected ? s.activeModifier : null, cut: id === s.selected ? s.cut : { ...s.cut, offset: [0, 0] } }));
 
 export async function start() {
   set({ boot: "loading", bootError: "" });
@@ -444,6 +457,9 @@ function followTarget(from: Transform, to: Transform) {
   set({ fixtures: fixtures.map(move), loads: loads.map((l) => ({ ...move(l), anchor: shift(l.anchor) })) });
 }
 
+/** Modifier shapes are placed on the plate, so turning or resizing a part leaves them behind. */
+export const staysPut = (o: Model) => o.modifiers.some((m) => "box" in m.volume || "cylinder" in m.volume || "sphere" in m.volume);
+
 async function recorded(f: () => Promise<void>) {
   const before = transforms();
   await f();
@@ -451,6 +467,8 @@ async function recorded(f: () => Promise<void>) {
   const moved = before.filter(([id, t]) => now.has(String(id)) && JSON.stringify(now.get(String(id))) !== JSON.stringify(t));
   const target = moved.find(([id]) => id === get().target);
   if (target) followTarget(target[1], now.get(String(target[0]))!);
+  const left = get().project.objects.find((o) => staysPut(o) && moved.some(([id, t]) => id === o.id && !sameShape(t, o.transform)));
+  if (left) toast(`The modifiers of ${left.name} stayed where they are. Check that they still cover the right places.`);
   if (moved.length) record({ kind: "transform", before: moved, after: moved.map(([id]) => [id, now.get(String(id))!]) });
 }
 
@@ -491,6 +509,39 @@ export const remove = (id: ModelId) =>
 export const arrange = () => guard(() => enqueue(() => recorded(async () => void (await call("model.arrange"), await refresh()))));
 export const orient = (id: ModelId, triangle?: number) =>
   guard(() => enqueue(() => recorded(async () => void (await call("model.orient", triangle === undefined ? { id } : { id, triangle }), await refresh()))));
+
+/** The cutting plane on the plate. A simple cut always lies flat. */
+export function cutPlane(o: Model, c: Cut, mode: Level): { point: Vec3; normal: Vec3 } {
+  const { min, max } = o.info;
+  const [x, y] = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2];
+  const z = min[2] + (max[2] - min[2]) * c.at;
+  if (mode === "simple" || !c.tilt) return { point: [x, y, z], normal: [0, 0, 1] };
+  const [a, b] = [MathUtils.degToRad(c.tilt), MathUtils.degToRad(c.turn)];
+  return { point: [x + c.offset[0], y + c.offset[1], z], normal: [Math.sin(a) * Math.cos(b), Math.sin(a) * Math.sin(b), Math.cos(a)] };
+}
+export const cutPart = (id: ModelId) =>
+  guard(async () => {
+    if (get().busy) return;
+    set({ busy: { kind: "load", title: "Cutting", stage: "", fraction: 0, cancelling: false } });
+    try {
+      await enqueue(async () => {
+        const { project, cut, mode, target } = get();
+        const o = project.objects.find((x) => x.id === id);
+        if (!o) return;
+        const old = new Set(project.objects.map((x) => x.id));
+        const { point, normal } = cutPlane(o, cut, mode);
+        await call("model.cut", { id, ...(normal[2] === 1 ? { z: point[2] } : { point, normal }), keep: cut.keep });
+        await refresh();
+        // Keeping both halves arranges the plate, which can move the part under test.
+        const [was, now] = [project, get().project].map((p) => p.objects.find((x) => x.id === target)?.transform);
+        if (was && now) followTarget(was, now);
+        // Earlier positions would put parts on top of the new halves.
+        set((s) => ({ undo: s.undo.filter((u) => u.kind !== "transform"), redo: [], cut: CUT, tool: "select", selected: s.project.objects.find((x) => !old.has(x.id))?.id ?? null }));
+      });
+    } finally {
+      set({ busy: null });
+    }
+  });
 
 async function applyObject(id: ModelId, p: ObjectPatch) {
   const o = await call<Model>("model.update", { id, ...p });
@@ -771,6 +822,14 @@ async function replaced(guide = "") {
   forgetStrength();
   await adopt(await call<Project>("project.get"));
 }
+export const newProject = () =>
+  guard(() =>
+    enqueue(async () => {
+      await call("project.new");
+      await replaced();
+      set({ tool: "select" });
+    }),
+  );
 export const openProject = (path: string) =>
   guard(async () => {
     await call("project.open", { path });

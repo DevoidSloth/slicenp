@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Download, Save, Trash2 } from "lucide-react";
+import { Download, Save, Trash2, TriangleAlert } from "lucide-react";
 import type { ImportReport, PresetSource, Scope, UserPreset } from "../api/types";
 import { call } from "../api/transport";
 import { pickPresetExport, pickPresets } from "../api/files";
@@ -176,6 +176,16 @@ export function PresetsDialog({ onClose }: { onClose: () => void }) {
                   {report.imported.length ? `Imported ${plural(report.imported.length, "preset")}.` : "Nothing was imported."}
                   {report.skipped.length ? ` Skipped ${plural(report.skipped.length, "file")}:` : ""}
                 </p>
+                {report.notes.length > 0 && (
+                  <div className="notice" data-kind="warn">
+                    <TriangleAlert size={14} />
+                    <ul>
+                      {report.notes.map((n) => (
+                        <li key={n}>{n}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
                 {report.skipped.length > 0 && (
                   <ul className="skipped">
                     {report.skipped.map((s) => (
