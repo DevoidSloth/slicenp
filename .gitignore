@@ -1,0 +1,11 @@
+/target
+node_modules/
+dist/
+*.ccnvs
+*.gcode
+*.gcode.3mf
+/app/src-tauri/gen/schemas
+.DS_Store
+
+# Optional third-party profile packs (built locally, never committed)
+/packs/
