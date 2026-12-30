@@ -2,9 +2,10 @@
 //! Method and results: `docs/infill-study.md`.
 //!
 //! ```text
-//! cargo run --release -p slicenp-core --example infill_study -- [--quick] [--checks] [--threads N] [--csv FILE]
+//! cargo run --release -p slicenp-core --example infill_study -- [--quick | --checks | --all] [--threads N] [--csv FILE] [--reuse FILE]
 //! ```
 //! The full run takes a while; `--quick` covers a few cases in under a minute.
+//! `--reuse` takes finished cases from an earlier `--csv` file.
 //! `--checks` runs the mesh, block-size and boundary-condition checks instead.
 
 use slicenp_core::field::{FieldMode, FieldSpec};
@@ -253,7 +254,36 @@ fn run(c: &Case) -> Option<Row> {
     })
 }
 
-fn run_all(cases: Vec<Case>, threads: usize, csv: Option<&str>) -> Vec<Row> {
+/// Rows of an earlier CSV file, for cases with the default block and mesh.
+fn load(path: &str) -> Vec<Row> {
+    let text = std::fs::read_to_string(path).expect("--reuse file");
+    text.lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(',').collect();
+            let v = |i: usize| f[i].parse::<f64>().unwrap_or(0.0);
+            let shape = SHAPES.iter().chain(&["planar"]).find(|s| **s == f[2])?;
+            let c = case(INFILLS.iter().find(|p| **p == f[0])?, v(1), shape);
+            (c.size[0] == v(5) && c.size[2] == v(6) && c.fine == (v(3), v(4) as usize)).then(|| Row {
+                rho: v(7),
+                solid: v(8),
+                e: std::array::from_fn(|i| v(9 + i)),
+                e_xy: std::array::from_fn(|i| v(15 + i)),
+                s: std::array::from_fn(|i| v(18 + i)),
+                s_xy: std::array::from_fn(|i| v(24 + i)),
+                s_z_alt: [v(27), v(28)],
+                free: None,
+                loose: v(32),
+                elements: v(33) as usize,
+                iterations: v(34) as usize,
+                converged: f[35] == "true",
+                case: c,
+            })
+        })
+        .collect()
+}
+
+fn run_all(cases: Vec<Case>, done: &[Row], threads: usize, csv: Option<&str>) -> Vec<Row> {
     let next = AtomicUsize::new(0);
     let rows: Mutex<Vec<(usize, Row)>> = Mutex::new(vec![]);
     let header = "pattern,setting,shape,voxels_per_bead,voxels_per_layer,block_x,block_z,rho,solid,Ex,Ey,Ez,Gxy,Gyz,Gzx,Exy_mean,Exy_min,Exy_max,Sx,Sy,Sz,Sxy,Syz,Szx,Sin_mean,Sin_min,Sin_max,Sz_1pct,Sz_5pct,free_Ex,free_Ey,free_Ez,loose,elements,iterations,converged";
@@ -270,7 +300,8 @@ fn run_all(cases: Vec<Case>, threads: usize, csv: Option<&str>) -> Vec<Row> {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(c) = cases.get(i) else { return };
                     let t = std::time::Instant::now();
-                    let Some(r) = pool.install(|| run(c)) else {
+                    let old = done.iter().find(|r| (r.case.pattern, r.case.density, r.case.shape) == (c.pattern, c.density, c.shape));
+                    let Some(r) = old.cloned().or_else(|| pool.install(|| run(c))) else {
                         eprintln!("{} {}% {}: no connected structure", c.pattern, c.density, c.shape);
                         continue;
                     };
@@ -323,16 +354,22 @@ fn main() {
         }
         cases.iter_mut().for_each(|c| c.size = [12.0, 12.0, 8.0]);
     } else {
-        for &p in INFILLS {
-            cases.extend(DENSITIES.map(|d| case(p, d, "planar")));
-        }
-        for p in CURVED {
-            for s in SHAPES {
-                cases.extend(DENSITIES.map(|d| case(p, d, s)));
+        // `--all` runs every density everywhere, which takes hours. The default
+        // skips densities that only refine secondary results.
+        let all = flag("--all");
+        for s in SHAPES {
+            for p in CURVED {
+                let main = p == "gyroid" || p == "cubic";
+                cases.extend(DENSITIES.iter().filter(|&&d| all || d == 25.0 || (main && d == 15.0)).map(|&d| case(p, d, s)));
             }
         }
+        for &p in INFILLS {
+            let minor = ["concentric", "hilbertcurve", "archimedeanchords", "octagramspiral", "lightning"].contains(&p);
+            cases.extend(DENSITIES.iter().filter(|&&d| all || !minor || d != 15.0).map(|&d| case(p, d, "planar")));
+        }
     }
-    let rows = run_all(cases, threads, value("--csv"));
+    let done = value("--reuse").map_or(vec![], load);
+    let rows = run_all(cases, &done, threads, value("--csv"));
 
     println!("## Planar layers\n\n| Pattern | Setting % | Deposited % | Ex | Ey | Ez | Gxy | Gyz | Gzx | E in layer min-max | S in layer | S across | S shear |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|");
     let pc = |x: f64| format!("{:.2}", x * 100.0);
@@ -380,7 +417,7 @@ fn checks(threads: usize, csv: Option<&str>) {
             v.push(Case { size, ..base.clone() });
         }
     }
-    let rows = run_all(v, threads, csv);
+    let rows = run_all(v, &[], threads, csv);
     println!("| Pattern | Shape | Voxels per bead, layer | Block mm | Deposited % | Voxelized % | Ex | Ez | Gxy | Gzx | Sx | Sz | Sz at 1%, 5% | Free sides Ex, Ez |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
     for r in rows {
         let p = |x: f64| format!("{:.2}", x * 100.0);
