@@ -350,6 +350,12 @@ impl<'a> EdgeIndex<'a> {
         out.sort_by(f64::total_cmp);
         out.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
     }
+    /// Distance from `a` to the first boundary crossing on the way to `b`.
+    pub fn first_hit(&self, a: P2, b: P2) -> Option<f64> {
+        let mut v = vec![];
+        self.crossings(a, b, &mut v);
+        v.first().map(|t| t * a.dist(b))
+    }
     pub fn crosses(&self, a: P2, b: P2) -> bool {
         let mut v = vec![];
         self.crossings(a, b, &mut v);

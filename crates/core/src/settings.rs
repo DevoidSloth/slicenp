@@ -155,7 +155,7 @@ macro_rules! settings {
 pub const INFILLS: &[&str] = &[
     "gyroid", "cubic", "adaptivecubic", "supportcubic", "grid", "line", "rectilinear", "alignedrectilinear", "zigzag",
     "triangles", "tri-hexagon", "honeycomb", "3dhoneycomb", "tpmsd", "tpmsp", "crosshatch", "concentric",
-    "hilbertcurve", "archimedeanchords", "octagramspiral", "lightning", "quartercubic", "wavecore",
+    "hilbertcurve", "archimedeanchords", "octagramspiral", "lightning", "quartercubic",
 ];
 const SOLIDS: &[&str] = &["monotonic", "monotonicline", "rectilinear", "alignedrectilinear", "concentric", "hilbertcurve", "archimedeanchords", "octagramspiral"];
 

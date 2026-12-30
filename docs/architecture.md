@@ -1,0 +1,84 @@
+# Architecture
+
+```
+crates/core   slicenp-core: everything that is not UI. No I/O beyond files it is handed.
+crates/cli    slicenp: command line, HTTP server for UI development, MCP server for AI models.
+app/          Desktop app (Tauri 2 shell, TypeScript UI). Windows and macOS.
+packs/        Optional third-party profile packs. Built locally, never committed.
+```
+
+## Core idea
+
+A curved layer is `z = zeta + g(x, y)`. Subtracting `g` from the mesh makes curved slicing
+planar slicing (`field.rs`), so walls, infill and supports are generated in 2D "field space".
+`Field::local(layer, point)` gives nozzle height and deposited thickness when G-code is written.
+Curved layers are clamped between a planar base and cap, which conserves volume exactly.
+
+A 3-axis toolhead cannot tilt, so the usable slope depends on nozzle protrusion **and part size**.
+`Field::build` scales `g` until every pair of points on a layer clears `ToolShape`; the finished
+toolpath is then checked again by simulation (`collide.rs`).
+
+## Core modules
+
+| Module | Owns |
+|---|---|
+| `geom` `mesh` | 2D regions, triangle meshes, STL/OBJ/3MF import |
+| `field` | layer shapes, clearance limits, layer planning |
+| `slice` `walls` `infill` `support` | 2D toolpath generation |
+| `plan` | turns a `Job` into ordered 3D toolpaths |
+| `gcode` `estimate` `collide` `threemf` | output, time estimate, verification, Bambu packaging |
+| `strength` | voxel FEA, layer-angle sweep, optimizer |
+| `settings` `profiles` `native` `materials` `template` | configuration |
+| `session` | stateful JSON API used by the app, the CLI and MCP |
+
+## Session API
+
+One entry point: `Session::call(method, params) -> Result<Value>`. The app reaches it through the
+Tauri command `rpc {method, params}`; browsers in development through `POST /rpc` with
+`{"method": ..., "params": ...}` answering `{"ok": value}` or `{"error": "message"}`
+(`slicenp serve --port 7878`, which also serves `app/dist`).
+Lengths mm, angles degrees, forces N, stresses MPa. Slots are 1-based. Binary arrays are base64, little endian.
+
+| Method | Params | Result |
+|---|---|---|
+| `catalog.printers` | | `[{id, vendor, model, nozzle, name, source}]` |
+| `catalog.filaments` | `{printer}` | `[{id, name, kind, source, note, default}]` |
+| `catalog.processes` | `{printer}` | same shape; `kind` is the layer height |
+| `catalog.packs` | | `[{id, name, source, license, vendors}]` |
+| `settings.defs` | | `{process: [Def], filament: [Def], printer: [Def]}`; `Def = {key, kind: float/int/bool/string/enum, default, level: simple/advanced/expert, category, group, label, unit, min, max, options, tip}` |
+| `project.get` | | `{printer, process, filaments: [id], overrides: {printer: {}, process: {}, filaments: [{}]}, resolved: {printer: {}, process: {}, filaments: [{}]}, changes: [Change], objects: [Object]}` |
+| `project.set` | any subset of `{printer, process, filaments, overrides, changes}` | as `project.get`. Changing `printer` picks its default process/filament unless given |
+| `project.save` / `project.open` | `{path}` | saved project as JSON file |
+| `model.load` | `{path}` or `{name, data}` (base64) | `[Object]`; `Object = {id, name, slot, info: {triangles, size, min, max, volume_mm3, watertight, open_edges, nonmanifold_edges}, transform: {translate:[x,y], rotate:[rx,ry,rz], scale:[x,y,z]}}` |
+| `model.mesh` | `{id}` | `{positions: base64 f32 xyz per triangle corner, in plate coordinates, paint: base64 u8 per triangle}` |
+| `model.update` | `{id, name?, slot?, transform?}` | `Object` |
+| `model.paint` | `{id, triangles: [int], slot}` (0 clears) | `Object` |
+| `model.duplicate` / `model.remove` | `{id}` | `[Object]` |
+| `model.arrange` | | `[Object]` |
+| `model.orient` | `{id, triangle?}` lay that face down, or automatic | `Object` |
+| `slice.run` | | `Summary` |
+| `slice.summary` | | last `Summary` or null |
+| `slice.preview` | | see below |
+| `slice.export` | `{path}` ending `.gcode` or `.gcode.3mf` | `{path, bytes}` |
+| `strength.analyze` | `LoadCase` | `StrengthReport` |
+| `strength.sweep` | `LoadCase` + `{angles?: [..], azimuths?: [..]}` | `{rows: [{angle, azimuth, mode, safety_factor, printable, limited_angle}], best}` |
+| `strength.optimize` | `LoadCase` + `{apply?: bool}` | `{baseline, candidates: [...], best: {field, settings, safety_factor}, gain, notes}` |
+| `progress` | | `{stage, fraction}` (safe to poll while another call runs) |
+| `cancel` | | stops the running slice or analysis |
+
+`Change = {z, slot?: n, pause?: bool, message?: string}`: from height `z` on, print with `slot`, and/or pause.
+
+`Summary = {layers, time_s, filament: [{slot, mm, g, cost}], cost, changes, manual_pauses, warnings: [str],
+ field: {mode, limited, max_slope_deg}, collisions: [{x, y, z, depth, layer}], can_export, time_by_role: {role: s}}`
+
+`slice.preview = {count, start: b64 f32 xyz*, end: b64 f32 xyz*, width: b64 f32, height: b64 f32, speed: b64 f32,
+ role: b64 u8, slot: b64 u8, layer: b64 u32, roles: [name], layer_z: [f]}` one entry per extruded or travel segment
+(role `travel` included; `layer` indexes `layer_z`).
+
+`LoadCase = {fixtures: [Pick], loads: [{pick: Pick, force: [fx, fy, fz]}], voxel?: mm, object?: id}`
+`Pick = {face: "+x"|"-x"|"+y"|"-y"|"+z"|"-z"} | {box: {min: [..], max: [..]}} | {sphere: {center: [..], radius}}`
+selects surface voxels, in plate coordinates.
+
+`StrengthReport = {safety_factor, failure_mode: "tension across layers"|"interlayer shear"|"in-plane", critical_point: [x,y,z],
+ max_displacement, max_von_mises, mass_g, voxel, elements, iterations, converged, hint,
+ cloud: {count, positions: b64 f32 xyz, utilization: b64 f32, displacement: b64 f32 xyz}}`

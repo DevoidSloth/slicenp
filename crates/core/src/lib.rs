@@ -2,12 +2,15 @@
 
 pub mod field;
 pub mod geom;
+pub mod infill;
 pub mod materials;
 pub mod mesh;
 pub mod native;
 pub mod profiles;
 pub mod settings;
+pub mod slice;
 pub mod template;
+pub mod walls;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
