@@ -298,6 +298,9 @@ settings!(Process {
     manual_unload_length: f64 = 0.0, Advanced, "Unload length", "mm", R(0.0, 1000.0), "Filament pulled back before the pause. 0 leaves unloading to you or the printer.";
     manual_purge_length: f64 = 30.0, Advanced, "Purge after swap", "mm", R(0.0, 500.0), "Extruded into the prime tower or at the park position after you resume.";
     manual_change_gcode: String = "", Expert, "Manual change G-code", "", Any, "Replaces the printer's pause command. Supports template variables.";
+    ["Multi-material" / "Several nozzles"]
+    ooze_prevention: bool = false, Expert, "Cool idle nozzles", "", Any, "For printers with several nozzles. Bambu Lab printers do this in their own change G-code.";
+    standby_temperature_delta: i64 = -40, Expert, "Idle nozzle temperature change", "°C", R(-150.0, 0.0), "";
     ["Multi-material" / "Prime tower"]
     enable_prime_tower: bool = true, Advanced, "Prime tower", "", Any, "";
     prime_tower_width: f64 = 35.0, Advanced, "Width", "mm", R(5.0, 200.0), "";
@@ -322,8 +325,6 @@ settings!(Process {
     print_sequence: String = "by layer", Advanced, "Print sequence", "", O(&["by layer", "by object"]), "By object finishes one object before the next. Objects need enough distance for the toolhead; this is checked.";
     exclude_object: bool = true, Advanced, "Allow skipping objects", "", Any, "Labels objects so Klipper, Marlin and RepRapFirmware can cancel one of them during the print. Not available on Bambu Lab printers.";
     enable_arc_fitting: bool = false, Expert, "Arc fitting", "", Any, "Writes G2/G3 arcs on flat layers for smaller files. Klipper needs [gcode_arcs].";
-    ooze_prevention: bool = false, Expert, "Cool idle nozzles", "", Any, "For printers with several nozzles. Bambu Lab printers do this in their own change G-code.";
-    standby_temperature_delta: i64 = -40, Expert, "Idle nozzle temperature change", "°C", R(-150.0, 0.0), "";
     gcode_comments: bool = false, Expert, "Verbose G-code", "", Any, "";
 });
 

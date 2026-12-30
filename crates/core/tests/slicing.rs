@@ -384,3 +384,18 @@ fn manual_changes_park_away_from_reserved_corners() {
         assert!(slicenp_core::geom::contains(&plan::bed_region(&mc), gcode::park(&mc, &part)), "{id}");
     }
 }
+
+#[test]
+fn no_layer_is_empty() {
+    for mode in ["planar", "conformal", "wave", "top_surface", "cone"] {
+        let o = run(&job(VORON, shapes::dome(40., 4., 4.), &[("np_mode", json!(mode))]));
+        let mut has = vec![false; o.summary.layers];
+        for c in &o.cmds {
+            if let Cmd::Move(m) = c {
+                has[m.layer as usize] |= m.e > 0.0 && m.w > 0.0;
+            }
+        }
+        let empty: Vec<usize> = (0..has.len()).filter(|&i| !has[i]).collect();
+        assert!(empty.is_empty(), "{mode}: {empty:?} of {}", has.len());
+    }
+}

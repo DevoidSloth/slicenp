@@ -362,6 +362,33 @@ pub fn plan(job: &Job, pr: &Progress) -> Result<Plan> {
     }
     pr.check()?;
 
+    // Curved layers are laid out over the whole footprint; above the part they hold nothing.
+    let n = (0..n).rev().find(|&i| !cells[i].is_empty()).map_or(0, |i| i + 1);
+    if n == 0 {
+        return Err(Error::Slice("Nothing to print: the model has no solid layers.".into()));
+    }
+    let (mut layers, mut nominal, mut windows) = (layers, nominal, windows);
+    layers.truncate(n);
+    nominal.truncate(n);
+    windows.truncate(n);
+    full.truncate(n);
+    cells.truncate(n);
+    hold.iter_mut().for_each(|h| h.truncate(n));
+    // Body layers that the curved skin replaces completely.
+    let n = if field.shell.is_some() {
+        let end = layers.iter().position(|l| l.curved).unwrap_or(n);
+        let from = (0..end).rev().find(|&i| !cells[i].is_empty()).map_or(0, |i| i + 1);
+        layers.drain(from..end);
+        nominal.drain(from..end);
+        windows.drain(from..end);
+        full.drain(from..end);
+        cells.drain(from..end);
+        hold.iter_mut().filter(|h| h.len() >= end).for_each(|h| { h.drain(from..end); });
+        layers.len()
+    } else {
+        n
+    };
+
     (pr.report)("Finding surfaces", 0.2);
     let cover = coverage(&field, &layers, &full, &windows, bb);
     let [enforce, block, seam_on, seam_off]: [Vec<Region>; 4] = hold.try_into().unwrap();
