@@ -9,6 +9,7 @@ pub mod native;
 pub mod profiles;
 pub mod settings;
 pub mod slice;
+pub mod strength;
 pub mod template;
 pub mod walls;
 
