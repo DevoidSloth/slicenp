@@ -127,7 +127,7 @@ async function work(stages: string[], ms = 420) {
 function safety(angle: number, azimuth: number, force: number) {
   const a = (angle * Math.PI) / 180;
   const dir = Math.cos(((azimuth - 20) * Math.PI) / 180);
-  return (190 / Math.max(force, 1)) * (0.74 + 0.5 * dir * Math.sin(2 * a) * Math.exp(-Math.abs(angle) / 60) - 0.25 * Math.sin(a) ** 2);
+  return (190 / Math.max(force, 1)) * (0.74 + 0.12 * dir * Math.sin(2 * a));
 }
 const totalForce = (lc: LoadCase) => lc.loads.reduce((s, l) => s + Math.hypot(...l.force), 0);
 
@@ -169,7 +169,8 @@ function analyze(lc: LoadCase): StrengthReport {
     elements: util.length,
     iterations: 184,
     converged: true,
-    hint: "The part pulls apart between layers near the large hole. Tilting layers towards +X moves this load into the printed lines.",
+    warnings: [],
+    hint: "The part pulls apart between layers near the large hole. More walls or turning the part on its side would help most.",
     cloud: { count: util.length, positions: encode(new Float32Array(pos)), utilization: encode(new Float32Array(util)), displacement: encode(new Float32Array(disp)) },
   };
 }
@@ -279,22 +280,28 @@ const methods: Record<string, (p: any) => unknown> = {
     const angles: number[] = lc.angles ?? [-30, -20, -10, 0, 10, 20, 30];
     const azimuths: number[] = lc.azimuths ?? [0, 90];
     await work(angles.map((a) => `Solving ${a}°`), 260);
-    const rows: SweepRow[] = azimuths.flatMap((azimuth) =>
-      angles.map((angle) => ({ angle, azimuth, mode: "tilt", safety_factor: safety(angle, azimuth, totalForce(lc)), printable: Math.abs(angle) <= 14, limited_angle: Math.max(-14, Math.min(14, angle)) })),
-    );
-    return { rows, best: rows.filter((r) => r.printable).sort((a, b) => b.safety_factor - a.safety_factor)[0] };
+    const row = (mode: string, angle: number, azimuth: number, k = 1): SweepRow => {
+      const got = Math.sign(angle) * Math.min(14, Math.abs(angle));
+      return { angle, azimuth, mode, safety_factor: safety(mode === "tilt" ? got : 0, azimuth, totalForce(lc)) * k, printable: got === angle, limited_angle: Math.abs(got), verified: angle === 0 };
+    };
+    const rows = [
+      row("planar", 0, 0),
+      ...angles.filter((a) => a).flatMap((a) => [...azimuths.map((z) => row("tilt", a, z)), row("cone", a, 0, 0.98), row("wave", a, 0, 1 + Math.min(14, Math.abs(a)) / 400)]),
+    ];
+    return { rows, best: rows.reduce((m, r) => (r.safety_factor > m.safety_factor ? r : m)), notes: ["Unverified rows reuse the planar stress field and are approximate."] };
   },
   "strength.optimize": async (lc) => {
     need(lc);
     await work(["Baseline", "Tilt candidates", "Wave candidates", "Freeform search", "Wall and infill search"], 700);
     const base = safety(0, 0, totalForce(lc));
-    const c = (mode: string, angle: number, k: number, settings: Values = {}) => ({ field: { mode, angle, azimuth: 20, wave_amplitude: 0.6, wave_length: 12, poly: [], max_angle: 30 }, settings, safety_factor: base * k });
-    const best = c("tilt", 12, 1.62, { wall_loops: 5, sparse_infill_density: 25 });
+    const c = (label: string, mode: string, angle: number, k: number, settings: Values = {}) => ({ label, mass_g: 21.8 * (1 + Object.keys(settings).length * 0.12), max_slope_deg: angle, field: { mode, angle, azimuth: 20, wave_amplitude: 0.6, wave_length: 12, poly: [], max_angle: 30 }, settings, safety_factor: base * k });
+    const best = c("Tilt with 5 walls", "tilt", 12, 1.62, { wall_loops: 5, sparse_infill_density: 25 });
     return {
-      baseline: base,
-      candidates: [c("planar", 0, 1), c("wave", 0, 1.17), c("tilt", 12, 1.34), c("cone", 8, 1.21), best],
+      baseline: c("Current settings", "planar", 0, 1),
+      candidates: [c("Wave", "wave", 0, 1.03), c("Tilt", "tilt", 12, 1.05), c("Cone", "cone", 8, 1.01), c("5 walls", "planar", 0, 1.55, { wall_loops: 5 }), best],
       best,
       gain: 1.62,
+      orientations: (["+z", "-z", "+x", "-x", "+y", "-y"] as const).map((up, i) => ({ up, safety_factor: base * [1, 1, 0.8, 0.8, 1.9, 1.9][i] })),
       notes: ["Two extra walls gave more strength than the same mass of infill."],
     };
   },

@@ -9,13 +9,11 @@ import { Beads, type Range } from "./Beads";
 import { OVER, RAMP } from "./colors";
 import { contours, spaceContours, updateContours, wearContours, type Contours } from "./layerShape";
 import { Regions } from "./regions";
+import { rotation } from "./rotation";
 
 type S = ReturnType<typeof useStore.getState>;
 const Z = new THREE.Vector3(0, 0, 1);
 const rad = THREE.MathUtils.degToRad;
-
-/** The backend rotates about X, then Y, then Z. */
-export const rotation = (r: Vec3) => new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(rad(r[0]), rad(r[1]), rad(r[2]), "ZYX"));
 
 interface Part {
   mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
@@ -577,7 +575,9 @@ export class Viewport {
     } else if (s.tab === "strength" && s.picking && h) {
       const r = this.regionsOf(h.part);
       const tris = r.grow(h.triangle, s.pickCurved);
-      const got = r.pick(tris, s.voxel);
+      const volume = s.project.objects.find((x) => x.id === h.id)?.info.volume_mm3 ?? 1e4;
+      // The solver picks about 90,000 cells when no size is given.
+      const got = r.pick(tris, s.voxel ?? Math.cbrt(volume / 9e4));
       const move = h.part.mesh.position;
       const shift = (v: Vec3): Vec3 => [v[0] + move.x, v[1] + move.y, v[2]];
       const pick = "box" in got.pick ? { box: { min: shift(got.pick.box.min), max: shift(got.pick.box.max) } } : got.pick;

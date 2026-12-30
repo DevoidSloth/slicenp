@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { Lock, MousePointerClick, MoveDown, Trash2, TriangleAlert } from "lucide-react";
-import type { Optimized, SweepRow, Vec3 } from "../api/types";
+import type { Face, Optimized, Vec3 } from "../api/types";
 import { count, optionName, show, trim } from "../format";
-import { analyze, applyOptimized, editLoads, fieldValues, optimize, setValues, sweep, useStore } from "../store";
+import { analyze, applyOptimized, editLoads, fieldValues, optimize, sweep, turnUp, useStore } from "../store";
 import { RAMP_CSS } from "../three/colors";
 import { IconButton, NumberInput, Segmented } from "./controls";
 import { SweepChart } from "./SweepChart";
@@ -129,6 +129,11 @@ function Report({ onLook }: { onLook: (p: Vec3) => void }) {
         <dd>{trim(r.mass_g, 1)} g</dd>
       </dl>
       {r.hint && <p className="hint">{r.hint}</p>}
+      {r.warnings.map((w) => (
+        <p key={w} className="notice" data-kind="warn">
+          <TriangleAlert size={14} /> {w}
+        </p>
+      ))}
       {!r.converged && (
         <p className="notice" data-kind="warn">
           <TriangleAlert size={14} /> The solver stopped before it settled. Treat this result with caution, or try a different detail level.
@@ -175,7 +180,7 @@ function SweepSection() {
   return (
     <section>
       <h3>Layer angle</h3>
-      <p className="hint">Solves the part with its layers tilted each way, to see which direction carries the load best.</p>
+      <p className="hint">Compares tilted, coned and waved layers. Expect small gains: tilts under 20° usually add only a few percent. Turning the whole part often helps more.</p>
       <div className="inline-fields">
         <label>
           Up to
@@ -201,33 +206,61 @@ function SweepSection() {
           Compare angles
         </button>
       </div>
-      {s && <SweepChart key={JSON.stringify(s.best)} rows={s.rows} best={s.best} onUse={(r: SweepRow) => void setValues("process", 0, { np_mode: "tilt", np_angle: r.angle, np_azimuth: r.azimuth })} />}
+      {s && <SweepChart key={JSON.stringify(s.best)} sweep={s} />}
     </section>
   );
 }
 
-function describe(c: Record<string, unknown>): string {
-  const f = (c.field ?? {}) as Record<string, unknown>;
-  const mode = String(f.mode ?? c.mode ?? c.name ?? "");
-  const angle = Number(f.angle);
-  const extra = Object.keys((c.settings ?? {}) as object).filter((k) => !k.startsWith("np_")).length;
-  return [optionName(mode || "candidate"), (mode === "tilt" || mode === "cone") && Number.isFinite(angle) && `${trim(angle, 1)}°`, extra && "with changed walls or infill"].filter(Boolean).join(" ");
+const SIDES: Record<Face, string> = { "+x": "Right side", "-x": "Left side", "+y": "Back side", "-y": "Front side", "+z": "Top, as it is now", "-z": "Bottom" };
+
+/** Turning the part usually changes strength more than any layer shape can. */
+function Orientations({ o }: { o: Optimized }) {
+  const { project, target } = useStore();
+  const id = target ?? project.objects[0]?.id;
+  if (!o.orientations?.length || id === undefined) return null;
+  const now = o.orientations.find((x) => x.up === "+z")?.safety_factor ?? o.baseline.safety_factor;
+  const best = o.orientations.reduce((m, x) => (x.safety_factor > m.safety_factor ? x : m));
+  return (
+    <details open={best.up !== "+z" && best.safety_factor > Math.max(now, o.best.safety_factor) * 1.05}>
+      <summary>Which side faces up</summary>
+      <table className="mini">
+        <tbody>
+          {[...o.orientations]
+            .sort((a, b) => b.safety_factor - a.safety_factor)
+            .map((x) => (
+              <tr key={x.up}>
+                <td>{SIDES[x.up]}</td>
+                <td>{trim(x.safety_factor, 2)}</td>
+                <td>
+                  {x.up !== "+z" && (
+                    <button type="button" className="link" onClick={() => turnUp(id, x.up)}>
+                      Turn part
+                    </button>
+                  )}
+                </td>
+              </tr>
+            ))}
+        </tbody>
+      </table>
+      <p className="hint">Predicted with flat layers. Turning the part clears its faces and loads.</p>
+    </details>
+  );
 }
 
 function OptimizeResult({ o }: { o: Optimized }) {
   const { applied, defs, before: start } = useStore();
-  const before = typeof o.baseline === "number" ? o.baseline : o.baseline.safety_factor;
+  const before = o.baseline.safety_factor;
   const after = o.best.safety_factor;
   const max = Math.max(before, after, 1);
   const values = { ...fieldValues(o.best.field), ...o.best.settings };
   const mode = String(values.np_mode);
   const relevant = (k: string) => !k.startsWith("np_") || k === "np_mode" || (k === "np_angle" && /tilt|cone/.test(mode)) || (k === "np_azimuth" && mode === "tilt") || (/wave/.test(k) && mode === "wave");
   const rows = defs.process.filter((d) => d.key in values && relevant(d.key));
-  const others = o.candidates.filter((c) => Number.isFinite(Number(c.safety_factor))).sort((a, b) => Number(b.safety_factor) - Number(a.safety_factor)).slice(0, 6);
-  const notes = Array.isArray(o.notes) ? o.notes : o.notes ? [o.notes] : [];
+  const others = [...o.candidates].sort((a, b) => b.safety_factor - a.safety_factor).slice(0, 8);
   return (
     <>
-      <div className="compare" role="img" aria-label={`Safety factor ${trim(before, 2)} before, ${trim(after, 2)} after`}>
+      <p className="hint">Predicted safety factor</p>
+      <div className="compare" role="img" aria-label={`Predicted safety factor ${trim(before, 2)} before, ${trim(after, 2)} after`}>
         {([["Before", before], ["After", after]] as const).map(([n, v]) => (
           <div key={n} data-after={n === "After" ? "" : undefined}>
             <span>{n}</span>
@@ -263,7 +296,8 @@ function OptimizeResult({ o }: { o: Optimized }) {
       ) : (
         <p className="hint">The current settings are already the strongest found.</p>
       )}
-      {notes.map((n) => (
+      <Orientations o={o} />
+      {o.notes.map((n) => (
         <p key={n} className="hint">
           {n}
         </p>
@@ -272,11 +306,19 @@ function OptimizeResult({ o }: { o: Optimized }) {
         <details>
           <summary>Other options tried</summary>
           <table className="mini">
+            <thead>
+              <tr>
+                <th>Settings</th>
+                <th>Factor</th>
+                <th>Mass</th>
+              </tr>
+            </thead>
             <tbody>
               {others.map((c, i) => (
                 <tr key={i}>
-                  <td>{describe(c)}</td>
-                  <td>{trim(Number(c.safety_factor), 2)}</td>
+                  <td>{c.label}</td>
+                  <td>{trim(c.safety_factor, 2)}</td>
+                  <td>{trim(c.mass_g, 0)} g</td>
                 </tr>
               ))}
             </tbody>
@@ -314,9 +356,10 @@ export function StrengthPanel({ onLook }: { onLook: (p: Vec3) => void }) {
         <section>
           <label className="inline-label">
             Detail
-            <select value={voxel} onChange={(e) => editLoads({ voxel: +e.target.value })}>
+            <select value={voxel ?? ""} onChange={(e) => editLoads({ voxel: e.target.value ? +e.target.value : null })}>
+              <option value="">Automatic</option>
               <option value={2.5}>Coarse, 2.5 mm</option>
-              <option value={1.5}>Normal, 1.5 mm</option>
+              <option value={1.5}>Medium, 1.5 mm</option>
               <option value={1}>Fine, 1 mm</option>
               <option value={0.6}>Very fine, 0.6 mm</option>
             </select>

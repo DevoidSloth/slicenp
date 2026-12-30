@@ -2,9 +2,11 @@ import { create } from "zustand";
 import { call, connect, type TransportKind } from "./api/transport";
 import { bytes, f32, u32 } from "./api/b64";
 import { isTauri } from "@tauri-apps/api/core";
+import { Euler, MathUtils, Matrix4, Quaternion, Vector3 } from "three";
+import { rotation } from "./three/rotation";
 import type { Source } from "./api/files";
 import type {
-  Change, Defs, LoadCase, Model, Optimized, PackRef, PresetRef, Preview, PrinterRef, Progress, Project, ProjectPatch,
+  Change, Defs, Face, LoadCase, Model, Optimized, PackRef, PresetRef, Preview, PrinterRef, Progress, Project, ProjectPatch,
   RawPreview, Scope, StrengthReport, Summary, Sweep, Transform, Value, Values, Vec3, Level, Pick3,
 } from "./api/types";
 
@@ -96,7 +98,10 @@ interface State {
   picking: "fixture" | "load" | null;
   pickCurved: boolean;
   activeLoad: number | null;
-  voxel: number;
+  /** Cell size in mm; null lets the solver choose. */
+  voxel: number | null;
+  /** Loads of the last strength job. The engine reuses them for "Optimize for strength". */
+  solved: string | null;
   report: StrengthReport | null;
   sweep: Sweep | null;
   optimized: Optimized | null;
@@ -150,7 +155,8 @@ export const useStore = create<State>(() => ({
   picking: null,
   pickCurved: false,
   activeLoad: null,
-  voxel: 1.5,
+  voxel: null,
+  solved: null,
   report: null,
   sweep: null,
   optimized: null,
@@ -322,11 +328,9 @@ export function setFilament(slot: number, id: string) {
 }
 export function addFilament() {
   const { filaments, overrides } = get().project;
-  const used = filaments.map((_, i) => slotColor(i + 1).toUpperCase());
-  const filament_colour = SLOT_COLORS.find((c) => !used.includes(c)) ?? SLOT_COLORS[filaments.length % SLOT_COLORS.length];
   void patchProject({
     filaments: [...filaments, filaments[filaments.length - 1]],
-    overrides: { ...overrides, filaments: [...filaments.map((_, i) => overrides.filaments[i] ?? {}), { filament_colour }] },
+    overrides: { ...overrides, filaments: [...filaments.map((_, i) => overrides.filaments[i] ?? {}), {}] },
   });
 }
 export const removeFilament = (slot: number) =>
@@ -340,7 +344,8 @@ export const removeFilament = (slot: number) =>
     set({ project: { ...project, objects: project.objects.map((o) => ({ ...o, slot: shift(o.slot) })) }, paintSlot: 1 });
     await patchProject({
       filaments: filaments.filter((_, i) => i !== slot - 1),
-      overrides: { ...overrides, filaments: filaments.map((_, i) => overrides.filaments[i] ?? {}).filter((_, i) => i !== slot - 1) },
+      overrides: { ...overrides, filaments: filaments.map((_, i) => ({ ...overrides.filaments[i], ...(i >= slot ? { filament_colour: slotColor(i + 1) } : {}) })).filter((_, i) => i !== slot - 1) },
+      // Slot colors follow their position unless set, so the shifted ones are pinned above.
       changes: changes.map((c) => (c.slot ? { ...c, slot: shift(c.slot) } : c)),
     });
   });
@@ -383,7 +388,6 @@ export const loadModels = (files: Source[]) =>
       await syncObjects(p.objects);
       touch();
       if (fresh.length) set({ selected: fresh[0].id });
-      if (before.size || fresh.length > 1) await syncObjects(await call<Model[]>("model.arrange").then(() => call<Project>("project.get")).then((q) => q.objects));
     } finally {
       set({ busy: null });
     }
@@ -554,7 +558,10 @@ export const slice = () =>
     const summary = await call<Summary>("slice.run");
     set((s) => ({ busy: s.busy && { ...s.busy, stage: "Loading preview", fraction: 1 } }));
     const preview = decodePreview(await call<RawPreview>("slice.preview"));
-    set({ summary, preview, stale: false, layers: [0, Math.max(0, preview.layerZ.length - 1)], move: Infinity, tab: "preview" });
+    // The highest layers of a curved print can be empty; open on the last one with material.
+    let last = preview.count - 1;
+    while (last > 0 && preview.roles[preview.role[last]] === "travel") last--;
+    set({ summary, preview, stale: false, layers: [0, preview.layer[last] ?? 0], move: Infinity, tab: "preview" });
   });
 export const exportTo = (path: string) =>
   guard(async () => {
@@ -569,7 +576,7 @@ export function loadCase(): LoadCase {
   return {
     fixtures: s.fixtures.map((f) => f.pick),
     loads: s.loads.map((l) => ({ pick: l.pick, force: l.force })),
-    voxel: s.voxel,
+    ...(s.voxel === null ? {} : { voxel: s.voxel }),
     ...(s.target === null ? {} : { object: s.target }),
   };
 }
@@ -585,11 +592,14 @@ export function addPick(id: ModelId, face: Omit<Fixture, "id">, anchor: Vec3) {
   if (s.picking === "fixture") editLoads({ target: id, fixtures: [...fixtures, { id: n, ...face }], loads });
   if (s.picking === "load") editLoads({ target: id, fixtures, loads: [...loads, { id: n, ...face, anchor, force: [0, 0, -100] }], activeLoad: n, picking: null });
 }
-export const analyze = () => job("analyze", "Strength analysis", async () => set({ report: await call<StrengthReport>("strength.analyze", loadCase()) }));
+export const loadsKey = () => JSON.stringify(loadCase());
+/** Whether the engine still has the loads shown in the strength view. */
+export const useLoadsKnown = () => useStore((s) => s.solved !== null && s.fixtures.length > 0 && s.loads.length > 0 && s.solved === loadsKey());
+export const analyze = () => job("analyze", "Strength analysis", async () => set({ report: await call<StrengthReport>("strength.analyze", loadCase()), solved: loadsKey() }));
 export const sweep = (angles: number[], azimuths: number[]) =>
-  job("sweep", "Angle sweep", async () => set({ sweep: await call<Sweep>("strength.sweep", { ...loadCase(), angles, azimuths }) }));
+  job("sweep", "Angle sweep", async () => set({ sweep: await call<Sweep>("strength.sweep", { ...loadCase(), angles, azimuths }), solved: loadsKey() }));
 export const optimize = () =>
-  job("optimize", "Optimization", async () => set({ optimized: await call<Optimized>("strength.optimize", { ...loadCase(), apply: false }), before: get().project.resolved.process, applied: false }));
+  job("optimize", "Optimization", async () => set({ optimized: await call<Optimized>("strength.optimize", { ...loadCase(), apply: false }), before: get().project.resolved.process, solved: loadsKey(), applied: false }));
 
 export function fieldValues(f: Record<string, unknown>): Values {
   const out: Values = {};
@@ -603,6 +613,16 @@ export async function applyOptimized() {
   if (!o) return;
   await setValues("process", 0, { ...fieldValues(o.best.field), ...o.best.settings });
   set({ optimized: o, applied: true });
+}
+
+/** Turns the part so that the given side faces up. */
+export function turnUp(id: ModelId, up: Face) {
+  const o = get().project.objects.find((x) => x.id === id);
+  if (!o) return;
+  const from = new Vector3().setComponent("xyz".indexOf(up[1]), up[0] === "+" ? 1 : -1);
+  const turn = new Matrix4().makeRotationFromQuaternion(new Quaternion().setFromUnitVectors(from, new Vector3(0, 0, 1)));
+  const e = new Euler().setFromRotationMatrix(turn.multiply(rotation(o.transform.rotate)), "ZYX");
+  void setTransform(id, { ...o.transform, rotate: [e.x, e.y, e.z].map((v) => +MathUtils.radToDeg(v).toFixed(3)) as Vec3 });
 }
 
 // ---- Projects ----
