@@ -1111,6 +1111,11 @@ fn assemble(job: &Job, field: Field, layers: Vec<Layer>, nominal: Vec<f64>, cove
 
     let mut plan = Plan { tower: None, first_layer: BBox2::of(&first_region), bbox: bb, layers: out, warnings: vec![], field, widths: wd, styles };
     plan.tower = tower(job, &plan, &mut warnings);
+    if let Some(t) = &plan.tower {
+        // Bed levelling must cover the tower as well.
+        plan.first_layer.add(t.rect.min);
+        plan.first_layer.add(t.rect.max);
+    }
     plan.warnings = warnings;
     Ok(plan)
 }

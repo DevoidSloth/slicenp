@@ -65,6 +65,8 @@ struct State {
     items: Vec<Item>,
     next: u32,
     output: Option<Arc<(Job, Output)>>,
+    /// The user's work, set aside while a calibration print is on the plate.
+    aside: Option<Box<State>>,
 }
 
 pub struct Session {
@@ -186,7 +188,7 @@ impl Session {
         }
         if filaments {
             let l = self.catalog.filaments(&st.printer);
-            let id = l.iter().find(|f| f.default).or(l.iter().find(|f| f.kind == "PLA")).map_or("native/filament/PLA".into(), |f| f.id.clone());
+            let id = l.iter().find(|f| f.default).or(l.iter().find(|f| f.id == "native/filament/PLA")).or(l.iter().find(|f| f.kind == "PLA")).map_or("native/filament/PLA".into(), |f| f.id.clone());
             let n = st.filaments.len().max(1);
             // Built-in filaments work on every printer; keep those.
             st.filaments.resize(n, id.clone());
@@ -237,7 +239,7 @@ impl Session {
         Ok(json!({
             "printer": st.printer, "process": st.process, "filaments": st.filaments, "overrides": st.over,
             "resolved": {"printer": p.settings.to_map(), "process": q.settings.to_map(), "filaments": f.iter().map(|f| f.settings.to_map()).collect::<Vec<_>>()},
-            "changes": st.changes, "objects": objects(st),
+            "changes": st.changes, "objects": objects(st), "calibrating": st.aside.is_some(),
         }))
     }
 
@@ -317,6 +319,7 @@ impl Session {
             None => (arg(p, "name")?, B64.decode(arg::<String>(p, "data")?).map_err(|_| bad("The file data is not valid base64."))?),
         };
         let parts = mesh::load(&name, &data)?;
+        self.end_calibration()?;
         let bed = self.resolve(&lock(&self.state))?.0.settings;
         self.edit(|st| {
             let c = [bed.bed_origin_x + bed.bed_x / 2.0, bed.bed_origin_y + bed.bed_y / 2.0];
@@ -658,6 +661,7 @@ impl Session {
                 let name = lock(&self.state).items.first().map_or("print".into(), |i| i.name.clone()) + ".gcode";
                 h.upload(&name, &self.package(&name, None)?, opt(&p, "start")?.unwrap_or(false))
             }
+            "calibration.end" => self.end_calibration(),
             "calibration.create" => self.calibrate(&p),
             "strength.analyze" | "strength.sweep" | "strength.optimize" => self.strength(method, &p),
             "progress" => {
@@ -672,8 +676,22 @@ impl Session {
         }
     }
 
+    /// Puts back what was on the plate before a calibration print.
+    fn end_calibration(&self) -> Result<Value> {
+        let mut st = lock(&self.state);
+        if let Some(a) = st.aside.take() {
+            // Printer and filament choices made meanwhile stay.
+            let over = if a.filaments == st.filaments { a.over.filaments.clone() } else { vec![] };
+            let printer = st.over.printer.clone();
+            *st = State { printer: st.printer.clone(), filaments: st.filaments.clone(), over: Overrides { printer, filaments: over, process: a.over.process.clone() }, process: if a.printer == st.printer { a.process.clone() } else { st.process.clone() }, ..*a };
+        }
+        self.project(&st)
+    }
+
     fn calibrate(&self, p: &Value) -> Result<Value> {
+        self.end_calibration()?;
         let mut st = lock(&self.state).clone();
+        st.aside = Some(Box::new(st.clone()));
         let (pr, _, fs) = self.resolve(&st)?;
         let t = calibrate::create(arg(p, "kind")?, opt(p, "from")?, opt(p, "to")?, opt(p, "step")?, &pr.settings, &fs[0].settings)?;
         st.items.clear();
@@ -695,6 +713,7 @@ impl Session {
         }
         let mut r = self.project(&st)?;
         r["guide"] = json!(t.guide);
+        r["calibrating"] = json!(true);
         *lock(&self.state) = st;
         Ok(r)
     }
@@ -881,6 +900,7 @@ mod tests {
         let s = with(&shapes::cuboid(20., 10., 5.));
         let p = s.call("project.get", json!({})).unwrap();
         assert_eq!(p["objects"][0]["info"]["watertight"], true);
+        assert_eq!(p["filaments"][0], "native/filament/PLA");
         s.call("project.set", json!({"overrides": {"process": {"np_mode": "wave", "wall_loops": 2}}})).unwrap();
         assert!(s.call("slice.export", json!({"path": "x.gcode"})).is_err());
         let sum = s.call("slice.run", json!({})).unwrap();
@@ -921,7 +941,10 @@ mod tests {
                 let o = s.output().unwrap();
                 let g = &o.1.gcode;
                 match *k {
-                    "temperature_tower" => assert!(g.contains("M104 S230") && g.contains("M104 S195")),
+                    "temperature_tower" => {
+                        let t: Vec<&str> = g.lines().filter(|l| l.starts_with("M104 S")).collect();
+                        assert!(t.contains(&"M104 S230") && t.contains(&"M104 S195"), "{t:?}");
+                    }
                     "pressure_advance" => assert!(g.matches("M900 K").count() >= 20),
                     "max_flow" => {
                         // Straight sides must reach the requested flow.
@@ -943,6 +966,11 @@ mod tests {
             }
         }
         assert!(s.call("calibration.create", json!({"kind": "flow", "step": 0})).is_err());
+        // Nothing of the tests may stay behind.
+        s.call("calibration.create", json!({"kind": "temperature_tower"})).unwrap();
+        let p = s.call("calibration.end", json!({})).unwrap();
+        assert_eq!((p["resolved"]["filaments"][0]["nozzle_temperature"].as_i64(), p["objects"].as_array().unwrap().len()), (Some(215), 0));
+        assert_eq!(p["overrides"]["process"], json!({}));
     }
     #[test]
     fn orient_lays_a_bracket_flat_and_faces_work() {
