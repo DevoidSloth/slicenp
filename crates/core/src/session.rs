@@ -832,16 +832,25 @@ impl Session {
         if files.is_empty() {
             return Err(bad(format!("No preset files found in {}.", path.display())));
         }
-        let (mut done, mut skipped) = (vec![], vec![]);
+        let (mut done, mut skipped, mut notes, mut generic) = (vec![], vec![], vec![], false);
         // Presets may build on others in the same folder: retry while that helps.
         while !files.is_empty() {
             let before = files.len();
             skipped.clear();
+            // Names still waiting, so that no stand-in replaces a parent that is about to come.
+            let waiting: Vec<String> = if generic { files.iter().filter_map(|f| {
+                let b = std::fs::read(f).ok()?;
+                let m: Raw = serde_json::from_str(String::from_utf8_lossy(&b).trim_start_matches('\u{feff}')).ok()?;
+                Some(m.get("name").and_then(Value::as_str).map_or_else(|| f.file_stem().unwrap_or_default().to_string_lossy().into_owned(), String::from))
+            }).collect() } else { vec![] };
             files.retain(|f| {
-                let one = || -> Result<String> {
+                let mut one = || -> Result<String> {
                     let b = std::fs::read(f)?;
                     let s = String::from_utf8_lossy(&b);
                     let m: Raw = serde_json::from_str(s.trim_start_matches('\u{feff}')).map_err(|_| bad("not a JSON preset"))?;
+                    if let Some(p) = m.get("inherits").and_then(Value::as_str).filter(|p| waiting.iter().any(|w| w == p)) {
+                        return Err(bad(format!("needs the preset '{p}', which could not be imported")));
+                    }
                     let u = match serde_json::from_value::<UserPreset>(Value::Object(m.clone())) {
                         Ok(mut u) if !u.base.starts_with("user/") => {
                             u.name = user::check_name(&u.name)?;
@@ -849,10 +858,13 @@ impl Session {
                         }
                         _ => {
                             let stem = f.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                            self.catalog.import(&m, m.get("name").and_then(Value::as_str).unwrap_or(&stem))?
+                            self.catalog.import(&m, m.get("name").and_then(Value::as_str).unwrap_or(&stem), generic)?
                         }
                     };
                     let id = u.id();
+                    if let Some(parent) = m.get("inherits").and_then(Value::as_str).filter(|p| generic && !p.is_empty() && !u.base.ends_with(&format!("/{p}")) && self.store().get(&format!("user/{}/{p}", u.kind.name())).is_none()) {
+                        notes.push(format!("{}: '{parent}' is not installed, so values it would have set come from {} instead.", u.name, u.base.rsplit('/').next().unwrap_or("")));
+                    }
                     self.store_mut().put(u, overwrite)?;
                     Ok(id)
                 };
@@ -868,10 +880,16 @@ impl Session {
                 }
             });
             if files.len() == before {
-                break;
+                if generic {
+                    break;
+                }
+                generic = true;
+            } else {
+                // A stand-in may be the parent of the rest.
+                generic = false;
             }
         }
-        Ok(json!({"imported": done, "skipped": skipped}))
+        Ok(json!({"imported": done, "skipped": skipped, "notes": notes}))
     }
 
     fn save(&self, path: &str) -> Result<Value> {
@@ -1091,8 +1109,13 @@ mod tests {
         std::fs::create_dir_all(&o).unwrap();
         std::fs::write(o.join("a.json"), r#"{"filament_settings_id":["Mine"],"name":"Mine PETG","inherits":"","filament_type":["PETG"],"nozzle_temperature":["251"],"filament_vendor":["X"]}"#).unwrap();
         std::fs::write(o.join("b.json"), "nonsense").unwrap();
+        std::fs::write(o.join("Kid.json"), r#"{"filament_settings_id":["K"],"name":"Kid","inherits":"Mom","nozzle_temperature":["231"]}"#).unwrap();
+        std::fs::write(o.join("Mom.json"), r#"{"filament_settings_id":["M"],"name":"Mom","inherits":"Gone @X","filament_flow_ratio":["0.91"]}"#).unwrap();
         let r = t.call("preset.import", json!({"path": o})).unwrap();
-        assert_eq!((r["imported"][0].as_str(), r["skipped"].as_array().unwrap().len()), (Some("user/filament/Mine PETG"), 1));
+        assert_eq!((r["imported"][0].as_str(), r["skipped"].as_array().unwrap().len()), (Some("user/filament/Mine PETG"), 1), "{r}");
+        assert!(r["notes"][0].as_str().unwrap().contains("Gone @X"), "{r}");
+        let kid = t.call("project.set", json!({"filaments": ["user/filament/Kid"], "overrides": {"filaments": [{}]}})).unwrap();
+        assert_eq!((kid["resolved"]["filaments"][0]["filament_flow_ratio"].as_f64(), kid["resolved"]["filaments"][0]["nozzle_temperature"].as_i64()), (Some(0.91), Some(231)));
         let q = t.call("project.set", json!({"filaments": ["user/filament/Mine PETG"], "overrides": {"filaments": [{}]}})).unwrap();
         assert_eq!((q["resolved"]["filaments"][0]["nozzle_temperature"].as_i64(), q["resolved"]["filaments"][0]["filament_type"].as_str()), (Some(251), Some("PETG")));
         std::fs::remove_dir_all(&dir).unwrap();

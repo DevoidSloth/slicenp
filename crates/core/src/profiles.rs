@@ -260,7 +260,8 @@ impl Catalog {
         }).collect()
     }
     /// Turns a preset file of Bambu Studio or OrcaSlicer into a user preset.
-    pub fn import(&self, m: &Raw, name: &str) -> Result<UserPreset> {
+    /// `generic` allows a built-in stand-in when the parent preset is unknown.
+    pub fn import(&self, m: &Raw, name: &str, generic: bool) -> Result<UserPreset> {
         let kind = foreign_kind(m).ok_or_else(|| Error::Config("not a preset".into()))?;
         let parent = s(m, "inherits");
         let find = || -> Option<(String, Raw)> {
@@ -283,6 +284,7 @@ impl Catalog {
                 r.extend(u.values.clone());
                 (u.base.clone(), r)
             }
+            (None, None) if !parent.is_empty() && !generic => return Err(Error::Config(format!("needs the preset '{parent}'"))),
             (None, None) => match kind {
                 Kind::Printer => return Err(Error::Config(format!("needs the printer profile '{parent}', which no installed pack has"))),
                 Kind::Filament => (format!("native/filament/{}", materials::by_kind(&s(m, "filament_type")).name), Raw::new()),
@@ -297,7 +299,11 @@ impl Catalog {
         let (new, old, known) = match kind {
             Kind::Printer => (import_printer(&full).to_map(), self.printer(&base)?.settings.to_map(), Printer::default().to_map()),
             Kind::Filament => (import_filament(&full, "").to_map(), self.filament(&base, "")?.settings.to_map(), Filament::default().to_map()),
-            Kind::Process => (import_process(&full, &pr).to_map(), self.process(&base, &pr)?.settings.to_map(), Process::default().to_map()),
+            Kind::Process => ({
+                let mut p = import_process(&full, &pr);
+                p.travel_speed = p.travel_speed.min(pr.machine_max_speed_x);
+                p.to_map()
+            }, self.process(&base, &pr)?.settings.to_map(), Process::default().to_map()),
         };
         let values = new.into_iter().filter(|(k, v)| old.get(k) != Some(v)).collect();
         let extra = m.iter().filter(|(k, _)| full.contains_key(*k) && !known.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
