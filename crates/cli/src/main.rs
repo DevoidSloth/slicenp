@@ -44,6 +44,9 @@ PICKS
 
 /// Shared with the desktop app.
 fn config_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("SLICENP_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        return Some(d.into());
+    }
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else if cfg!(target_os = "macos") {
