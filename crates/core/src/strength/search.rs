@@ -16,12 +16,23 @@ const COARSE: f64 = 20_000.0;
 const FULL_SHAPE: f64 = 0.99;
 /// Improvements below this are within model noise and are not reported as a win.
 const MIN_GAIN: f64 = 0.01;
+/// Curved layers print slower and risk collisions, so they must beat the best flat
+/// result by this much and reach this slope in degrees. Basis: over four parts and
+/// five grids (30k to 180k elements) the largest false gain of a tilt was 1.9%, and
+/// no tilt of 2 degrees changed strength upwards by more than 0.8%. See the ignored
+/// test `shape_gain_noise`.
+const CURVE_GAIN: f64 = 0.03;
+const CURVE_SLOPE: f64 = 2.0;
+fn curve_pays(safety: f64, slope: f64, flat: f64) -> bool {
+    slope >= CURVE_SLOPE && safety > flat * (1.0 + CURVE_GAIN)
+}
 
 /// Patterns the optimizer may switch to. Left out: patterns that do not connect in
 /// plane, whose density depends on the part, or whose lines cross at the same spot
 /// in every layer (grid, triangles). The model rates the last group highly, but
-/// published tests rank it lowest, see `docs/infill-study.md`.
-const CHOICES: [&str; 8] = ["cubic", "quartercubic", "gyroid", "tpmsd", "tpmsp", "honeycomb", "3dhoneycomb", "crosshatch"];
+/// published tests rank it lowest. Honeycomb is out because it halves its strength
+/// on tilted layers, which the flat-layer laws miss. See `docs/infill-study.md`.
+const CHOICES: [&str; 7] = ["cubic", "quartercubic", "gyroid", "tpmsd", "tpmsp", "3dhoneycomb", "crosshatch"];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -130,8 +141,11 @@ pub fn sweep(setup: Setup, p: &SweepParams, ctl: &Control) -> Result<SweepReport
     let rows: Vec<SweepRow> = rows.into_iter().map(|r| r.0).collect();
     // Curving layers must pay for itself; on ties prefer the gentler request.
     let top = rows[1..].iter().filter(|r| r.verified).reduce(|b, r| if r.safety_factor > b.safety_factor * 1.0001 { r } else { b });
-    let best = top.filter(|r| r.safety_factor > rows[0].safety_factor * (1.0 + MIN_GAIN)).unwrap_or(&rows[0]).clone();
+    let best = top.filter(|r| curve_pays(r.safety_factor, r.limited_angle, rows[0].safety_factor)).unwrap_or(&rows[0]).clone();
     let mut notes = model.vox.warnings.clone();
+    if best.mode == FieldMode::Planar {
+        notes.push(FLAT_NOTE.into());
+    }
     let cut = rows.iter().filter(|r| !r.printable).count();
     if cut > 0 {
         notes.push(format!("{cut} of {} shapes exceed the slope or toolhead clearance limit. Their safety factor is for the reachable angle shown.", rows.len()));
@@ -317,6 +331,30 @@ fn best_shape(setup: &Setup, stresses: &Stresses, base: &FieldSpec, ctl: &Contro
     Ok(bake(&build_field(setup, &best.0)))
 }
 
+const FLAT_NOTE: &str = "Curved layers would add less than 3% here, so flat layers are recommended.";
+
+/// The candidate to recommend; `all[0]` is the current setup. Flat layers win unless
+/// a curve pays for itself. A curve the user already has may stay when going flat
+/// would cost strength, so the result is never weaker than the current setup.
+fn pick<'a>(all: &'a [Candidate], current: &FieldSpec) -> &'a Candidate {
+    let base = &all[0];
+    let best = |keep: &dyn Fn(&Candidate) -> bool| all.iter().filter(|c| c.converged && keep(c)).max_by(|a, b| a.safety_factor.total_cmp(&b.safety_factor));
+    let is_flat = |c: &Candidate| c.field.mode == FieldMode::Planar;
+    let flat = best(&is_flat);
+    let reference = flat.map_or(0.0, |c| c.safety_factor);
+    if let Some(c) = best(&|c| !is_flat(c) && curve_pays(c.safety_factor, c.max_slope_deg, reference)) {
+        // The current shape is kept if a new one adds next to nothing.
+        let kept = best(&|k| k.field == *current && k.safety_factor * (1.0 + MIN_GAIN) > c.safety_factor);
+        let c = kept.unwrap_or(c);
+        return if c.safety_factor > base.safety_factor * (1.0 + MIN_GAIN) { c } else { base };
+    }
+    let enough = if is_flat(base) { 1.0 + MIN_GAIN } else { 1.0 };
+    match flat {
+        Some(c) if c.safety_factor > base.safety_factor * enough => c,
+        _ => best(&|c| c.field == *current && c.safety_factor > base.safety_factor * (1.0 + MIN_GAIN)).unwrap_or(base),
+    }
+}
+
 /// Finds the strongest printable layer shape and wall/infill settings within a
 /// mass budget. The result is never worse than the baseline on the fine grid.
 pub fn optimize(setup: Setup, p: &OptimizeParams, ctl: &Control) -> Result<OptimizeReport> {
@@ -333,16 +371,6 @@ pub fn optimize(setup: Setup, p: &OptimizeParams, ctl: &Control) -> Result<Optim
     let base_field = build_field(&setup, &base_spec);
     let base_layout = Layout::new(process, setup.printer);
     let quick = coarse.solve(&base_field, &base_layout, None, &ctl.part("Solving baseline", 0.0, 0.05))?;
-
-    // Part orientation: layers along each world axis, same stress.
-    let orientations: Vec<Orientation> = [Face::PosZ, Face::NegZ, Face::PosX, Face::NegX, Face::PosY, Face::NegY]
-        .into_iter()
-        .map(|up| {
-            let mut n = [0.0; 3];
-            n[up.index() / 2] = 1.0;
-            Orientation { up, safety_factor: quick.stresses.judge(|_| n).safety() }
-        })
-        .collect();
 
     let shape = best_shape(&setup, &quick.stresses, &base_spec, &ctl.part("Searching layer shapes", 0.05, 0.2))?;
     let shape_field = build_field(&setup, &shape);
@@ -425,7 +453,7 @@ pub fn optimize(setup: Setup, p: &OptimizeParams, ctl: &Control) -> Result<Optim
         }
         m
     };
-    let check = |label: &str, spec: &FieldSpec, q: &Process, guess: Option<&[f64]>, c: &Control| -> Result<(Candidate, Vec<f64>)> {
+    let check = |label: &str, spec: &FieldSpec, q: &Process, guess: Option<&[f64]>, c: &Control| -> Result<(Candidate, Solution)> {
         let f = build_field(&setup, spec);
         let s = model.solve(&f, &Layout::new(q, setup.printer), guess, c)?;
         let cand = Candidate {
@@ -438,20 +466,37 @@ pub fn optimize(setup: Setup, p: &OptimizeParams, ctl: &Control) -> Result<Optim
             max_slope_deg: f.max_slope_deg,
             converged: s.converged,
         };
-        Ok((cand, s.u))
+        Ok((cand, s))
     };
-    let (baseline, u) = check("Current settings", &base_spec, process, None, &ctl.part("Verifying", 0.65, 0.75))?;
+    let (baseline, base) = check("Current settings", &base_spec, process, None, &ctl.part("Verifying", 0.65, 0.75))?;
+    // Part orientation: layers along each world axis, same stress as the baseline.
+    let orientations: Vec<Orientation> = [Face::PosZ, Face::NegZ, Face::PosX, Face::NegX, Face::PosY, Face::NegY]
+        .into_iter()
+        .map(|up| {
+            let mut n = [0.0; 3];
+            n[up.index() / 2] = 1.0;
+            Orientation { up, safety_factor: base.stresses.judge(|_| n).safety() }
+        })
+        .collect();
+
     let mut jobs: Vec<(&str, &FieldSpec, &Process)> = vec![];
     let has_settings = !changed(&tuned).is_empty();
-    if shape != base_spec {
+    let flat = FieldSpec { mode: FieldMode::Planar, ..base_spec.clone() };
+    if flat != base_spec {
+        jobs.push(("Flat layers", &flat, process));
+        if has_settings {
+            jobs.push(("Flat layers, walls and infill", &flat, &tuned));
+        }
+    }
+    if shape != base_spec && shape != flat {
         jobs.push(("Layer shape only", &shape, process));
     }
     if has_settings {
         jobs.push(("Walls and infill only", &base_spec, &tuned));
-        if shape != base_spec {
+        if shape != base_spec && shape != flat {
             jobs.push(("Layer shape, walls and infill", &shape, &tuned));
         }
-        if shape2 != base_spec && shape2 != shape {
+        if shape2 != base_spec && shape2 != shape && shape2 != flat {
             jobs.push(("Refined layer shape, walls and infill", &shape2, &tuned));
         }
     }
@@ -459,32 +504,37 @@ pub fn optimize(setup: Setup, p: &OptimizeParams, ctl: &Control) -> Result<Optim
     let n = jobs.len() as f64;
     for (i, (label, spec, q)) in jobs.into_iter().enumerate() {
         let c = ctl.part("Verifying", 0.75 + 0.25 * i as f64 / n, 0.75 + 0.25 * (i + 1) as f64 / n);
-        candidates.push(check(label, spec, q, Some(&u), &c)?.0);
+        candidates.push(check(label, spec, q, Some(&base.u), &c)?.0);
     }
     candidates.sort_by(|a, b| b.safety_factor.total_cmp(&a.safety_factor));
 
     let mut notes = model.vox.warnings.clone();
     notes.push("Safety factors are model predictions from estimated material data, not measurements. Test critical parts.".into());
-    let top = candidates.iter().find(|c| c.converged && baseline.converged && c.safety_factor > baseline.safety_factor * (1.0 + MIN_GAIN));
-    // A new layer shape that adds next to nothing is not worth printing.
-    let win = top.map(|t| candidates.iter().find(|c| c.converged && c.field == base_spec && c.safety_factor * (1.0 + MIN_GAIN) > t.safety_factor).unwrap_or(t));
-    let best = win.unwrap_or(&baseline);
+    let all: Vec<Candidate> = std::iter::once(&baseline).chain(&candidates).cloned().collect();
+    let best = if baseline.converged { pick(&all, &base_spec) } else { &all[0] };
+    let kept = std::ptr::eq(best, &all[0]);
     let gain = best.safety_factor / baseline.safety_factor - 1.0;
-    if win.is_none() {
-        notes.push("No printable change improved the predicted strength by more than 1%, so the current settings are kept.".into());
+    if kept {
+        notes.push("No printable change improved the predicted strength by enough to matter, so the current settings are kept.".into());
     } else {
-        notes.push(format!("Predicted safety factor rises from {:.2} to {:.2} with {:+.0}% filament.", baseline.safety_factor, best.safety_factor, (best.mass_g / baseline.mass_g - 1.0) * 100.0));
+        notes.push(format!("Predicted safety factor goes from {:.2} to {:.2} with {:+.0}% filament.", baseline.safety_factor, best.safety_factor, (best.mass_g / baseline.mass_g - 1.0) * 100.0));
         if best.settings.contains_key("sparse_infill_pattern") {
             notes.push("The infill pattern was chosen from simulated coefficients that assume perfect bonds; differences between similar patterns are uncertain.".into());
         }
     }
-    let shape_gain = candidates.iter().filter(|c| c.settings.is_empty()).map(|c| c.safety_factor / baseline.safety_factor - 1.0).fold(0.0, f64::max);
-    if win.is_some() && best.field != base_spec && shape_gain < 0.05 {
+    if best.field.mode == FieldMode::Planar {
+        let steep = all.iter().filter(|c| c.field.mode != FieldMode::Planar && c.safety_factor > best.safety_factor * (1.0 + CURVE_GAIN)).map(|c| c.max_slope_deg).fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))));
+        notes.push(match steep {
+            Some(v) => format!("The strongest curve found is only {v:.1} degrees steep, which is within the model's error, so flat layers are recommended."),
+            None => FLAT_NOTE.into(),
+        });
+    }
+    let shape_gain = candidates.iter().filter(|c| c.settings.is_empty() && c.field.mode != FieldMode::Planar).map(|c| c.safety_factor / baseline.safety_factor - 1.0).fold(0.0, f64::max);
+    if !kept && best.field.mode != FieldMode::Planar && best.field != base_spec && shape_gain < 0.05 {
         notes.push(format!("Layer shape alone changes strength by {:+.0}%. Most of the gain comes from walls and infill.", shape_gain * 100.0));
     }
     let turned = orientations[2..].iter().max_by(|a, b| a.safety_factor.total_cmp(&b.safety_factor)).unwrap();
-    // Compare on the coarse grid that produced the orientation figures.
-    let turn_gain = turned.safety_factor / quick.verdict.safety() - 1.0;
+    let turn_gain = turned.safety_factor / baseline.safety_factor - 1.0;
     if 1.0 + turn_gain > (1.0 + shape_gain) * 1.05 {
         notes.insert(
             0,
@@ -500,4 +550,36 @@ pub fn optimize(setup: Setup, p: &OptimizeParams, ctl: &Control) -> Result<Optim
     let best = Best { field: best.field.clone(), settings: best.settings.clone(), safety_factor: best.safety_factor };
     ctl.part("Verifying", 0.99, 1.0).step(1.0);
     Ok(OptimizeReport { baseline, candidates, best, gain, orientations, notes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(mode: FieldMode, slope: f64, safety_factor: f64) -> Candidate {
+        let field = FieldSpec { mode, angle: slope, ..Default::default() };
+        Candidate { label: String::new(), field, settings: Map::new(), safety_factor, failure_mode: Mode::InPlane, mass_g: 1.0, max_slope_deg: slope, converged: true }
+    }
+
+    #[test]
+    fn curves_must_pay_for_themselves() {
+        use FieldMode::{Planar, Tilt};
+        let base = candidate(Planar, 0.0, 1.2);
+        let choose = |rest: &[Candidate]| {
+            let all: Vec<_> = std::iter::once(base.clone()).chain(rest.iter().cloned()).collect();
+            let c = pick(&all, &base.field);
+            (c.field.mode, c.safety_factor)
+        };
+        // The reported dome plate: a 0.137 degree tilt once won here.
+        assert_eq!(choose(&[candidate(Tilt, 0.137, 1.765), candidate(Planar, 0.0, 1.74)]), (Planar, 1.74));
+        assert_eq!(choose(&[candidate(Tilt, 0.137, 1.765), candidate(Planar, 0.0, 1.6)]), (Planar, 1.6));
+        assert_eq!(choose(&[candidate(Tilt, 12.0, 1.765), candidate(Planar, 0.0, 1.74)]), (Planar, 1.74));
+        assert_eq!(choose(&[candidate(Tilt, 12.0, 1.9), candidate(Planar, 0.0, 1.74)]), (Tilt, 1.9));
+        assert_eq!(choose(&[candidate(Planar, 0.0, 1.205)]), (Planar, 1.2));
+        // From a curved start: flat when it costs nothing, otherwise the curve stays.
+        let start = candidate(Tilt, 10.0, 1.2);
+        for (flat, want) in [(1.21, Planar), (1.19, Tilt)] {
+            assert_eq!(pick(&[start.clone(), candidate(Planar, 0.0, flat)], &start.field).field.mode, want);
+        }
+    }
 }

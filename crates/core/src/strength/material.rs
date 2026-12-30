@@ -38,7 +38,7 @@ macro_rules! laws {
 /// Fits to finite-element homogenisation of this slicer's own toolpaths, printed
 /// flat at settings of 10 to 40%. Method, errors and limits: `docs/infill-study.md`;
 /// regenerate with the `infill_study` example. Bonds and crossings are taken as
-/// perfect, so real infill is weaker, by up to about two times against published tests.
+/// perfect. Published values differ by up to about two times, mostly downwards for stiffness.
 ///
 /// In-layer values are harmonic means over all directions, because the load
 /// direction relative to the lines is unknown here. The last six patterns barely

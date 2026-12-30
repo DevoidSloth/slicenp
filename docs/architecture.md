@@ -75,7 +75,7 @@ Lengths mm, angles degrees, forces N, stresses MPa. Slots are 1-based. Binary ar
 | `printer.send` | as above plus `{start?: bool}` | `{ok, name}` |
 | `strength.analyze` | `LoadCase` | `StrengthReport` |
 | `strength.sweep` | `LoadCase` + `{angles?: [..], azimuths?: [..]}` | `{rows: [{angle, azimuth, mode, safety_factor, printable, limited_angle}], best}` |
-| `strength.optimize` | `LoadCase` + `{apply?: bool}` | `{baseline, candidates: [...], best: {field, settings, safety_factor}, gain, notes}` |
+| `strength.optimize` | `LoadCase` + `{apply?: bool}` | `{baseline, candidates: [...], best: {field, settings, safety_factor}, gain, orientations, notes}`. Reported numbers use the same grid and method as `strength.analyze`. A curved shape is recommended only if it is at least 2 degrees steep and 3% stronger than the best flat result |
 | `progress` | | `{stage, fraction}` (safe to poll while another call runs) |
 | `cancel` | | stops the running slice or analysis |
 

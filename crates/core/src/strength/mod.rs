@@ -511,6 +511,10 @@ pub fn analyze(setup: Setup, case: &LoadCase, ctl: &Control) -> Result<StrengthR
     if !setup.mesh.info().watertight {
         warnings.push("The mesh is not watertight, so the analyzed solid may be incomplete.".into());
     }
+    let q = setup.process;
+    if q.sparse_infill_pattern == "honeycomb" && q.sparse_infill_density < 99.0 && field.max_slope_deg > 10.0 && field.spec.mode != FieldMode::Wave {
+        warnings.push("Honeycomb infill loses up to half its strength across steeply tilted layers. This result does not include that loss; cubic or gyroid are safer here.".into());
+    }
     warnings.extend(material_note(setup.filament));
     ctl.part("Solving", 0.95, 1.0).step(1.0);
     Ok(StrengthReport {
