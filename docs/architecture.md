@@ -61,14 +61,17 @@ Lengths mm, angles degrees, forces N, stresses MPa. Slots are 1-based. Binary ar
 | `slice.summary` | | last `Summary` or null |
 | `slice.preview` | | see below |
 | `slice.image` | `{view?: iso/top/front/side/section, layer?, size?}` | `{mime, data: base64 PNG}` |
-| `slice.export` | `{path}` ending `.gcode` or `.gcode.3mf` | `{path, bytes}` |
+| `slice.export` | `{path, thumbnail?: base64 PNG}` ending `.gcode` or `.gcode.3mf` | `{path, bytes}` |
+| `calibration.create` | `{kind: temperature_tower/flow/pressure_advance/max_flow/retraction, from?, to?, step?}` | replaces the plate; as `project.get` plus `guide` |
+| `printer.test` | `{kind: moonraker/octoprint/prusalink, url, api_key?}` | `{ok, info}` |
+| `printer.send` | as above plus `{start?: bool}` | `{ok, name}` |
 | `strength.analyze` | `LoadCase` | `StrengthReport` |
 | `strength.sweep` | `LoadCase` + `{angles?: [..], azimuths?: [..]}` | `{rows: [{angle, azimuth, mode, safety_factor, printable, limited_angle}], best}` |
 | `strength.optimize` | `LoadCase` + `{apply?: bool}` | `{baseline, candidates: [...], best: {field, settings, safety_factor}, gain, notes}` |
 | `progress` | | `{stage, fraction}` (safe to poll while another call runs) |
 | `cancel` | | stops the running slice or analysis |
 
-`Change = {z, slot?: n, pause?: bool, message?: string}`: from height `z` on, print with `slot`, and/or pause.
+`Change = {z, slot?: n, pause?: bool, message?: string, gcode?: string}`: from height `z` on, print with `slot`, and/or pause.
 
 `Summary = {layers, time_s, filament: [{slot, mm, g, cost}], cost, changes, manual_pauses, warnings: [str],
  field: {mode, limited, max_slope_deg}, collisions: [{x, y, z, depth, layer}], can_export, time_by_role: {role: s}}`
