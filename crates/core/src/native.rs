@@ -103,22 +103,26 @@ pub fn list() -> impl Iterator<Item = (&'static str, &'static str)> {
     ROWS.iter().map(|r| (r.0, r.1))
 }
 
-const PRIME: &str = "G1 Z2 F600\nG1 X{print_bed_min[0]+5} Y{print_bed_min[1]+5} F6000\nG1 Z0.3 F600\nG1 X{print_bed_min[0]+65} E9 F900\nG1 X{print_bed_min[0]+105} E9 F900\nG92 E0\nG1 Z2 F600\n";
+/// A line of filament near the front edge, clear of reserved corners and inside round beds.
+fn prime(from: [f64; 2], len: f64) -> String {
+    let [x, y] = from;
+    format!("G1 Z2 F600\nG1 X{x:.1} Y{y:.1} F6000\nG1 Z0.3 F600\nG1 X{:.1} E{:.1} F900\nG1 X{:.1} E{:.1} F900\nG92 E0\nG1 Z2 F600\n", x + len * 0.6, len * 0.09, x + len, len * 0.09)
+}
 
-fn start(flavor: &str) -> String {
+fn start(flavor: &str, prime: &str) -> String {
     let heat = "M140 S[bed_temperature_initial_layer_single]\nM104 S150\n";
     let wait = "M190 S[bed_temperature_initial_layer_single]\nM109 S[nozzle_temperature_initial_layer]\n";
     match flavor {
         // Plain Bambu start: homes, heats, enables the stored mesh, loads the first AMS slot.
-        "bambu" => format!("{heat}M190 S[bed_temperature_initial_layer_single]\nG90\nM83\nM109 S150\nG28\nG29.2 S1\n{{if filament_slots > 1 && color_change_mode == \"auto\"}}M620 S[initial_extruder]A\nM109 S[nozzle_temperature_initial_layer]\nT[initial_extruder]\nM621 S[initial_extruder]A\n{{endif}}M109 S[nozzle_temperature_initial_layer]\nM975 S1\n{PRIME}"),
-        "klipper" => format!("{heat}G90\nM83\nG28\n{wait}{PRIME}"),
-        "reprapfirmware" => format!("G21\nG90\nM83\n{heat}G28\n{wait}{PRIME}"),
-        _ => format!("G21\nG90\nM83\n{heat}G28\nM420 S1\n{wait}{PRIME}"),
+        "bambu" => format!("{heat}M190 S[bed_temperature_initial_layer_single]\nG90\nM83\nM109 S150\nG28\nG29.2 S1\n{{if filament_slots > 1 && color_change_mode == \"auto\"}}M620 S[initial_extruder]A\nM109 S[nozzle_temperature_initial_layer]\nT[initial_extruder]\nM621 S[initial_extruder]A\n{{endif}}M109 S[nozzle_temperature_initial_layer]\nM975 S1\n{prime}"),
+        "klipper" => format!("{heat}G90\nM83\nG28\n{wait}{prime}"),
+        "reprapfirmware" => format!("G21\nG90\nM83\n{heat}G28\n{wait}{prime}"),
+        _ => format!("G21\nG90\nM83\n{heat}G28\nM420 S1\n{wait}{prime}"),
     }
 }
 
-fn end(flavor: &str) -> String {
-    let up = "G91\nG1 E-2 F1800\nG1 Z{min(10, printable_height - max_layer_z)} F600\nG90\nG1 X{print_bed_min[0]+5} Y{print_bed_max[1]-10} F6000\n";
+fn end(flavor: &str, park: [f64; 2]) -> String {
+    let up = format!("G90\nM83\nG1 E-2 F1800\nG1 Z{{min(max_layer_z + 10, printable_height)}} F600\nG1 X{:.1} Y{:.1} F6000\n", park[0], park[1]);
     let motors = if flavor == "bambu" { "M106 P2 S0\nM17 S\n" } else { "" };
     format!("{up}M104 S0\nM140 S0\nM106 S0\n{motors}M84\n")
 }
@@ -128,6 +132,14 @@ pub fn printer(vendor: &str, model: &str, nozzle: f64) -> Option<Printer> {
     let [x, y, z] = r.2;
     let round = vendor == "FLSun";
     let toolchanger = matches!((vendor, model), ("E3D", _) | ("Jubilee", _) | ("Prusa", "XL") | ("UltiMaker", "S5") | ("Snapmaker", _) | ("Raise3D", _));
+    let corner = matches!(model, "X1 Carbon" | "X1" | "X1E" | "P1S" | "P1P");
+    let r2 = x / 2.0;
+    let (line, len, park) = if round {
+        ([-r2 * 0.35, -r2 * 0.85], r2 * 0.7, [0.0, r2 * 0.85])
+    } else {
+        let x0 = if corner { 25.0 } else { 5.0 };
+        ([x0, 5.0], (x - x0 - 5.0).min(100.0), [5.0, y - 10.0])
+    };
     Some(Printer {
         printer_model: format!("{vendor} {model}"),
         nozzle_diameter: nozzle,
@@ -137,7 +149,7 @@ pub fn printer(vendor: &str, model: &str, nozzle: f64) -> Option<Printer> {
         bed_origin_y: if round { -y / 2.0 } else { 0.0 },
         bed_round: round,
         printable_height: z,
-        bed_exclude_area: if matches!(model, "X1 Carbon" | "X1" | "X1E" | "P1S" | "P1P") { "0x0,18x0,18x28,0x28".into() } else { String::new() },
+        bed_exclude_area: if corner { "0x0,18x0,18x28,0x28".into() } else { String::new() },
         gcode_flavor: r.3.into(),
         single_extruder_multi_material: !toolchanger,
         filament_slots: r.6,
@@ -156,8 +168,8 @@ pub fn printer(vendor: &str, model: &str, nozzle: f64) -> Option<Printer> {
         machine_max_acceleration_travel: r.4[1],
         machine_max_acceleration_z: if r.4[2] > 100.0 { r.4[1] } else { 500.0 },
         retraction_length: r.5,
-        machine_start_gcode: start(r.3),
-        machine_end_gcode: end(r.3),
+        machine_start_gcode: start(r.3, &prime(line, len)),
+        machine_end_gcode: end(r.3, park),
         change_filament_gcode: if r.3 == "bambu" {
             "M620 S[next_extruder]A\nG1 Z{max_layer_z + 3} F1200\nM109 S[new_filament_temp]\nT[next_extruder]\nM621 S[next_extruder]A\n".into()
         } else {

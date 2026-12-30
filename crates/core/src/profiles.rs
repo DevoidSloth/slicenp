@@ -587,19 +587,24 @@ fn native_process(name: &str, pr: &Printer) -> Option<Preset<Process>> {
 /// stops it. Many profiles inherit M601 (Prusa only) or M400 U1 (Bambu only), and a
 /// manual filament swap must never run on without stopping.
 fn pause_code(code: &str, flavor: &str, prusa: bool) -> String {
+    if stops(code, flavor, prusa, false) { code.trim().into() } else { pause_default(flavor, prusa).into() }
+}
+/// Whether this G-code makes the firmware wait for the user. `macros` accepts Klipper
+/// macros of the user, which cannot be looked into.
+pub(crate) fn stops(code: &str, flavor: &str, prusa: bool, macros: bool) -> bool {
     let words = |l: &str| l.split(';').next().unwrap_or("").trim().to_uppercase();
-    let stops = code.lines().map(words).filter(|l| !l.is_empty()).any(|l| {
+    code.lines().map(words).filter(|l| !l.is_empty()).any(|l| {
         let c = l.split_whitespace().next().unwrap_or("");
+        let code = c.len() > 1 && c.starts_with(['G', 'M', 'T']) && c[1..].starts_with(|x: char| x.is_ascii_digit());
         match flavor {
             "bambu" => l.starts_with("M400 U1"),
-            "klipper" => matches!(c, "PAUSE" | "M25" | "M600"),
+            "klipper" => matches!(c, "PAUSE" | "M25" | "M600") || macros && !code && !c.starts_with("SET_") && c != "RESPOND",
             "reprapfirmware" => matches!(c, "M226" | "M25" | "M600"),
-            _ => prusa && c == "M601" || c.starts_with('M') && !matches!(c, "M601" | "M400"),
+            _ => prusa && c == "M601" || matches!(c, "M0" | "M1" | "M25" | "M125" | "M226" | "M600" | "M2000" | "@PAUSE"),
         }
-    });
-    if stops {
-        return code.trim().into();
-    }
+    })
+}
+pub(crate) fn pause_default(flavor: &str, prusa: bool) -> &'static str {
     match flavor {
         "bambu" => "M400 U1",
         "klipper" => "PAUSE",
@@ -608,7 +613,6 @@ fn pause_code(code: &str, flavor: &str, prusa: bool) -> String {
         _ if prusa => "M601",
         _ => "M0",
     }
-    .into()
 }
 
 fn import_printer(r: &Raw) -> Printer {

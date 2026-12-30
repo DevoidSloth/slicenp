@@ -399,3 +399,215 @@ fn no_layer_is_empty() {
         assert!(empty.is_empty(), "{mode}: {empty:?} of {}", has.len());
     }
 }
+
+/// Highest prime tower bead of every layer against the part's own height.
+fn tower_gap(o: &Output) -> f64 {
+    let (mut z, mut worst) = (0.0, 0.0f64);
+    let mut tower: std::collections::BTreeMap<u32, f64> = Default::default();
+    for c in &o.cmds {
+        match c {
+            Cmd::Layer(_, h, _) => z = *h,
+            Cmd::Move(m) if m.role == Role::PrimeTower => {
+                assert!(m.to[2] <= z + 1e-6, "tower above layer {}: {} > {z}", m.layer, m.to[2]);
+                tower.insert(m.layer, z - m.to[2]);
+            }
+            _ => {}
+        }
+    }
+    assert!(!tower.is_empty(), "no tower");
+    tower.values().for_each(|g| worst = worst.max(*g));
+    worst
+}
+#[test]
+fn the_prime_tower_stays_level_with_the_part() {
+    for set in [
+        vec![("adaptive_layers", json!(true)), ("layer_height", json!(0.12))],
+        vec![("raft_layers", json!(2))],
+        vec![("raft_layers", json!(3)), ("adaptive_layers", json!(true)), ("layer_height", json!(0.12))],
+    ] {
+        let mut j = job(P1S, shapes::cuboid(30., 30., 20.), &set);
+        j.changes = vec![Change { z: 15.0, slot: Some(2), ..Default::default() }];
+        let o = run(&j);
+        assert!(tower_gap(&o) < 1e-6, "{set:?}: {}", tower_gap(&o));
+        assert!(o.summary.can_export, "{set:?}: {:?}", o.summary.collisions.first());
+    }
+}
+#[test]
+fn towers_next_to_curved_layers_clear_the_head() {
+    for mode in ["wave", "top_surface", "conformal", "tilt"] {
+        let mut j = job(P1S, shapes::dome(30., 5., 3.), &[("np_mode", json!(mode))]);
+        j.changes = vec![Change { z: 3.0, slot: Some(2), ..Default::default() }];
+        let o = run(&j);
+        assert!(o.summary.can_export, "{mode}: {:?}", o.summary.collisions.first());
+    }
+}
+
+#[test]
+fn toolpaths_outside_the_machine_are_refused() {
+    let part = || shapes::cuboid(30., 30., 5.);
+    let err = |j: &Job| try_run(j).err().map(|e| e.to_string()).unwrap_or_default();
+    let mut j = job(P1S, part(), &[]);
+    j.printer.settings.z_offset = -0.3;
+    assert!(err(&j).contains("Z offset"), "{}", err(&j));
+    j.printer.settings.z_offset = -0.05;
+    run(&j);
+    // Grows past the edge after validation.
+    let mut j = job(P1S, shapes::cuboid(240., 240., 1.), &[]);
+    j.filaments[0].settings.filament_shrink = 80.0;
+    assert!(err(&j).contains("build plate"), "{}", err(&j));
+    // Printing in the corner the machine reserves.
+    let mut j = job(P1S, part(), &[("brim_type", json!("no_brim")), ("skirt_loops", json!(0))]);
+    j.objects[0].mesh.place([17., 17.]);
+    assert!(err(&j).contains("build plate"), "{}", err(&j));
+    let mut j = job("native/Creality/Ender-3 0.4", part(), &[("color_change_mode", json!("manual")), ("manual_park_x", json!(500))]);
+    j.changes = vec![Change { z: 2.0, slot: Some(2), ..Default::default() }];
+    assert!(err(&j).contains("head movement"), "{}", err(&j));
+    // A brim at the edge is cut, not refused.
+    let mut j = job(VORON, part(), &[("brim_type", json!("outer_only"))]);
+    j.objects[0].mesh.place([15.5, 15.5]);
+    let o = run(&j);
+    assert!(length(&o, Role::Brim) > 100.0 && o.summary.warnings.iter().any(|w| w.contains("cut at its edge")));
+    let j = job(VORON, part(), &[("np_mode", json!("freeform")), ("np_poly", json!("nan"))]);
+    assert!(err(&j).contains("not a number"));
+}
+
+#[test]
+fn a_pause_that_would_not_stop_is_refused() {
+    let mut j = job("native/Creality/Ender-3 0.4", shapes::cuboid(20., 20., 5.), &[("color_change_mode", json!("manual"))]);
+    j.changes = vec![Change { z: 2.0, slot: Some(2), ..Default::default() }];
+    run(&j);
+    for (key, v) in [("manual_change_gcode", "M300"), ("manual_change_gcode", "; M0")] {
+        let mut k = j.clone();
+        k.process.settings.set(key, &json!(v));
+        assert!(try_run(&k).is_err_and(|e| e.to_string().contains("does not stop")), "{v}");
+    }
+    let mut k = j.clone();
+    k.printer.settings.gcode_flavor = "klipper".into();
+    assert!(try_run(&k).is_err());
+    k.printer.settings.machine_pause_gcode = "MY_FILAMENT_SWAP".into();
+    run(&k);
+    // Any pause heats up again: some firmware cools down while waiting.
+    let mut k = j.clone();
+    k.changes = vec![Change { z: 2.0, pause: true, ..Default::default() }];
+    assert!(run(&k).gcode.split("; PAUSE_PRINTING").nth(1).unwrap().lines().take(10).any(|l| l.starts_with("M109")));
+}
+
+/// Net filament position from the text, as firmware counts it, in both extruder modes.
+fn fed(g: &str) -> f64 {
+    let (mut rel, mut e, mut sum) = (false, 0.0, 0.0);
+    for l in g.lines() {
+        let l = l.split(';').next().unwrap();
+        match l.split_whitespace().next() {
+            Some("M83") => rel = true,
+            Some("M82") => rel = false,
+            Some("G92") => e = 0.0,
+            Some("G0" | "G1" | "G2" | "G3") => {
+                if let Some(v) = l.split_whitespace().find_map(|p| p.strip_prefix('E')).and_then(|v| v.parse::<f64>().ok()) {
+                    sum += if rel { v } else { v - e };
+                    e = if rel { e } else { v };
+                }
+            }
+            _ => {}
+        }
+    }
+    sum
+}
+#[test]
+fn absolute_and_relative_extrusion_feed_the_same_filament() {
+    let mut j = job("native/Creality/Ender-3 0.4", shapes::cuboid(20., 20., 5.), &[("color_change_mode", json!("manual")), ("manual_unload_length", json!(60))]);
+    j.changes = vec![Change { z: 2.0, slot: Some(2), ..Default::default() }];
+    let a = fed(&run(&j).gcode);
+    j.printer.settings.use_relative_e_distances = false;
+    let o = run(&j);
+    assert!(o.gcode.contains("M82"));
+    // The start G-code uses relative mode in both.
+    assert!((fed(&o.gcode) - a).abs() < 0.3, "{} {a}", fed(&o.gcode));
+}
+
+#[test]
+fn custom_gcode_cannot_leave_another_mode_behind() {
+    let mut j = job("native/Creality/Ender-3 0.4", shapes::cuboid(20., 20., 2.), &[]);
+    j.printer.settings.layer_change_gcode = "G91\nG1 Z1 F600".into();
+    let g = run(&j).gcode;
+    for part in g.split("G91\nG1 Z1 F600\n").skip(1) {
+        assert!(part.starts_with("G90\nG21\nM83\nG92 E0"), "{}", &part[..60]);
+    }
+}
+
+#[test]
+fn tool_changers_keep_each_nozzle_primed_and_cool_all_of_them() {
+    let mut j = job("native/E3D/ToolChanger 0.4", shapes::cuboid(20., 20., 5.), &[]);
+    j.changes = vec![Change { z: 2.0, slot: Some(2), ..Default::default() }, Change { z: 3.0, slot: Some(1), ..Default::default() }];
+    let o = run(&j);
+    let end = o.gcode.split("MACHINE_END_GCODE_START").nth(1).unwrap();
+    assert!(end.contains("M104 T0 S0") && end.contains("M104 T1 S0"));
+    // Every retraction of a nozzle is given back to that nozzle.
+    let mut net = [0.0f64; 3];
+    for c in &o.cmds {
+        if let Cmd::Move(m) = c {
+            if m.role == Role::Travel {
+                net[m.slot as usize - 1] += m.e;
+            }
+        }
+    }
+    let len = j.printer.settings.retraction_length;
+    assert!(net.iter().all(|n| *n <= 1e-6 && *n >= -len - 1e-6), "{net:?}");
+    // After a change the head goes up before it goes across.
+    let i = o.cmds.iter().position(|c| matches!(c, Cmd::Dwell(_, s) if s.contains("T1"))).unwrap();
+    let m = o.cmds[i..].iter().filter_map(|c| if let Cmd::Move(m) = c { Some(m) } else { None }).find(|m| m.e == 0.0).unwrap();
+    assert_eq!(m.sync, 4);
+}
+
+#[test]
+fn layer_gcode_never_runs_above_a_finished_object() {
+    let mut j = two(VORON, 80.0, &[("print_sequence", json!("by object"))]);
+    j.printer.settings.layer_change_gcode = "G1 Z{layer_z} F600".into();
+    let o = run(&j);
+    let mut at = [0.0; 3];
+    let mut top: Vec<([f64; 2], f64)> = vec![];
+    let mut z = 0.0;
+    for c in &o.cmds {
+        match c {
+            Cmd::Move(m) => {
+                if m.e > 0.0 && m.role != Role::Travel { top.push(([m.to[0], m.to[1]], m.to[2])); }
+                at = m.to;
+            }
+            Cmd::Layer(_, h, _) => z = *h,
+            Cmd::Raw(s) if s.starts_with("G1 Z") => {
+                let near = top.iter().filter(|t| (t.0[0] - at[0]).hypot(t.0[1] - at[1]) < 5.0).map(|t| t.1).fold(0.0, f64::max);
+                assert!(near <= z + 1e-6, "drops to {z} above material at {near}");
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn values_cannot_add_commands() {
+    let mut j = job(VORON, shapes::cuboid(20., 20., 2.), &[]);
+    j.printer.raw.insert("printer_settings_id".into(), json!("x\nM104 S300\rM140 S120"));
+    j.printer.settings.printer_model = "y\r\nM104 S301".into();
+    let g = run(&j).gcode;
+    assert!(!g.split(['\n', '\r']).any(|l| l.starts_with("M104 S30") || l.starts_with("M140 S120")));
+}
+
+#[test]
+fn built_in_start_and_end_code_stays_on_the_plate() {
+    let c = Catalog::default();
+    for r in c.printers() {
+        let p = c.printer(&r.id).unwrap().settings;
+        let bed = plan::bed_region(&p);
+        for g in [&p.machine_start_gcode, &p.machine_end_gcode] {
+            let (mut x, mut y) = (None, None);
+            for l in g.lines().filter(|l| l.starts_with("G1")) {
+                for w in l.split_whitespace() {
+                    if let Some(v) = w.strip_prefix('X') { x = v.parse::<f64>().ok() }
+                    if let Some(v) = w.strip_prefix('Y') { y = v.parse::<f64>().ok() }
+                }
+                if let (Some(x), Some(y)) = (x, y) {
+                    assert!(slicenp_core::geom::contains(&bed, slicenp_core::geom::p2(x, y)), "{}: {l}", r.id);
+                }
+            }
+        }
+    }
+}

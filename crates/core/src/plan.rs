@@ -503,6 +503,13 @@ fn validate(job: &Job, w: &mut Vec<String>) -> Result<()> {
         w.push(format!("Layer height is above the printer's {:.2} mm maximum.", mc.max_layer_height));
     }
     let raft = raft_height(ps);
+    if ps.initial_layer_print_height + mc.z_offset < 0.05 {
+        return e(format!("A Z offset of {:.2} mm would press the nozzle into the build plate on the {:.2} mm first layer. Set offsets this large in the printer's firmware.", mc.z_offset, ps.initial_layer_print_height));
+    }
+    let top = job.objects.iter().map(|o| o.mesh.bounds().1[2]).fold(0.0, f64::max);
+    if job.changes.iter().any(|c| c.z > top) {
+        w.push(format!("A color change or pause lies above the {top:.1} mm tall print and is skipped."));
+    }
     for o in &job.objects {
         region::check(&o.settings, true)?;
         for m in &o.mods {
@@ -522,7 +529,7 @@ fn validate(job: &Job, w: &mut Vec<String>) -> Result<()> {
         if out {
             return e(format!("'{}' is outside the build plate.", o.name));
         }
-        if hi[2] + raft > mc.printable_height + eps {
+        if hi[2] + raft + mc.z_offset.max(0.0) > mc.printable_height + eps {
             return e(format!("'{}' is {:.1} mm tall; the printer can reach {:.1} mm.", o.name, hi[2], mc.printable_height));
         }
         let ex = exclude_region(mc);
@@ -1141,7 +1148,7 @@ fn assemble(job: &Job, field: Field, layers: Vec<Layer>, nominal: Vec<f64>, cove
             us = us.into_iter().filter_map(|u| if u.slot == s { rest.push(u); None } else { Some(u) }).collect();
             let mut paths = vec![];
             if i == 0 && groups.is_empty() && ps.raft_layers == 0 {
-                paths.extend(adhesion(job, &first_region, &wd, &nominal, &layers));
+                paths.extend(adhesion(job, &first_region, &wd, &nominal, &layers, &mut warnings));
             }
             while !rest.is_empty() {
                 // Supports first: overhangs of this layer may rest on them.
@@ -1185,14 +1192,18 @@ fn assemble(job: &Job, field: Field, layers: Vec<Layer>, nominal: Vec<f64>, cove
     Ok(plan)
 }
 
-fn adhesion(job: &Job, foot: &Region, wd: &Widths, z: &[f64], layers: &[Layer]) -> Vec<Ex> {
+fn adhesion(job: &Job, foot: &Region, wd: &Widths, z: &[f64], layers: &[Layer], warnings: &mut Vec<String>) -> Vec<Ex> {
     let ps = &job.process.settings;
     let s = walls::spacing(wd.first, layers[0].dz);
     let mut out = vec![];
-    let ring = |r: Region, role: Role, out: &mut Vec<Ex>| {
+    let bed = bed_region(&job.printer.settings);
+    let mut cut = false;
+    let mut ring = |r: Region, role: Role, out: &mut Vec<Ex>| {
         for mut p in r {
             p.push(p[0]);
-            out.push(Ex::new(role, p, wd.first));
+            let runs = inside_runs(&p, &bed);
+            cut |= runs.len() != 1 || runs[0].len() != p.len();
+            out.extend(runs.into_iter().map(|p| Ex::new(role, p, wd.first)));
         }
     };
     let reach = ps.brim_width;
@@ -1221,7 +1232,22 @@ fn adhesion(job: &Job, foot: &Region, wd: &Widths, z: &[f64], layers: &[Layer]) 
             ring(offset_round(&outer, ps.brim_object_gap + s * (k as f64 + 0.5)), Role::Brim, &mut out);
         }
     }
+    if cut {
+        warnings.push("The brim or skirt does not fit on the build plate and was cut at its edge.".into());
+    }
     out
+}
+
+/// Parts of a path that lie inside a region. An untouched path keeps its points.
+fn inside_runs(p: &[P2], r: &Region) -> Vec<Path> {
+    let fine: Path = p.windows(2).flat_map(|w| {
+        let n = w[0].dist(w[1]).ceil().max(1.0) as usize;
+        (0..n).map(move |k| w[0].lerp(w[1], k as f64 / n as f64))
+    }).chain(p.last().copied()).collect();
+    if fine.iter().all(|&q| contains(r, q)) {
+        return vec![p.to_vec()];
+    }
+    fine.split(|&q| !contains(r, q)).filter(|s| path_len(s, false) > 2.0).map(|s| s.to_vec()).collect()
 }
 
 fn emit(u: Unit, ps: &Process, infill_first: bool, layer: usize, hints: &Hints, seams: &mut Vec<P2>, pos: &mut P2, out: &mut Vec<Ex>) {
@@ -1476,15 +1502,24 @@ fn tower(job: &Job, plan: &Plan, warnings: &mut Vec<String>) -> Option<Tower> {
         diff(&[r.clone()], &bed).is_empty() && intersect(&[r], &foot).is_empty()
     };
     let o = if ps.wipe_tower_x >= 0.0 && ps.wipe_tower_y >= 0.0 {
-        Some(p2(ps.wipe_tower_x, ps.wipe_tower_y))
+        let o = p2(ps.wipe_tower_x, ps.wipe_tower_y);
+        if fits(o) {
+            Some(o)
+        } else {
+            warnings.push("The prime tower does not fit at the position that is set, so a free spot was chosen.".into());
+            None
+        }
     } else {
+        None
+    };
+    let o = o.or_else(|| {
         let c = plan.bbox.center();
         let (nx, ny) = (24, 24);
         (0..nx * ny)
             .map(|k| p2(mc.bed_origin_x + mc.bed_x * (k % nx) as f64 / nx as f64, mc.bed_origin_y + mc.bed_y * (k / nx) as f64 / ny as f64))
             .filter(|&o| fits(o))
             .min_by(|a, b| a.dist(c).total_cmp(&b.dist(c)))
-    };
+    });
     match o {
         Some(o) => Some(Tower { rect: BBox2 { min: o, max: o + p2(w, depth) }, band, last_layer }),
         None => {

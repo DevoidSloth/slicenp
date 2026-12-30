@@ -104,6 +104,8 @@ struct Writer<'a> {
     slot: u8,
     layer: u32,
     retracted: f64,
+    /// Retraction left in each nozzle of a tool changer when it was put away.
+    parked: Vec<f64>,
     map: HMap,
     curved: bool,
     /// Tail of the last extrusion, for wiping.
@@ -173,6 +175,7 @@ pub fn write(job: &Job, plan: &Plan, pr: &Progress) -> Result<Output> {
         slot: first,
         layer: 0,
         retracted: 0.0,
+        parked: vec![0.0; job.filaments.len()],
         map: HMap::new(bed, 0.5),
         curved,
         tail: vec![],
@@ -198,6 +201,7 @@ pub fn write(job: &Job, plan: &Plan, pr: &Progress) -> Result<Output> {
     }
     let total = n * passes.len();
     for (k, pass) in passes.iter().enumerate() {
+        let mut fresh = true;
         for (i, l) in plan.layers.iter().enumerate() {
             if i % 32 == 0 {
                 pr.check()?;
@@ -212,10 +216,15 @@ pub fn write(job: &Job, plan: &Plan, pr: &Progress) -> Result<Output> {
             one.groups.iter_mut().for_each(|g| g.paths.retain(|e| e.object == *o || (k == 0 && e.object == 0)));
             one.groups.retain(|g| !g.paths.is_empty());
             if !one.groups.is_empty() {
-                if i == 0 && k > 0 {
+                if fresh && k > 0 {
+                    // Layer G-code may move Z, so it must not run above the last object.
+                    if let Some(p) = one.groups.iter().flat_map(|g| &g.paths).flat_map(|e| &e.pts).next() {
+                        w.above(*p, 0.0);
+                    }
                     let t = w.fil().nozzle_temperature_initial_layer;
                     w.raw(format!("M104 S{t}"));
                 }
+                fresh = false;
                 w.layer(i, &one)?;
             }
         }
@@ -224,11 +233,10 @@ pub fn write(job: &Job, plan: &Plan, pr: &Progress) -> Result<Output> {
 
     (pr.report)("Checking clearance", 0.94);
     let mut warnings = plan.warnings.clone();
-    let collisions = if curved {
-        collide::verify(&w.cmds, start, bed, &mc.tool(), ps.layer_height, plan.field.max_slope_deg)
-    } else {
-        vec![]
-    };
+    w.bounds(start)?;
+    // Flat layers may brush each other by up to a layer, for example at scarf seams.
+    let step = if curved { ps.layer_height } else { plan.layers.iter().map(|l| l.layer.dz).fold(ps.layer_height, f64::max) * 1.5 };
+    let collisions = collide::verify(&w.cmds, start, bed, &mc.tool(), step, plan.field.max_slope_deg);
     if !collisions.is_empty() {
         warnings.push(if sequence {
             format!("The toolhead would touch a finished object in {} places. Move the objects further apart or print by layer.", collisions.len())
@@ -319,7 +327,12 @@ impl<'a> Writer<'a> {
         if !has(&["M104", "M109", "PRINT_START", "START_PRINT", "print_start"]) {
             self.raw(format!("M109 S{}", f.nozzle_temperature_initial_layer));
         }
+        let waits = has(&["M109", "PRINT_START", "START_PRINT", "print_start", "TEMPERATURE_WAIT"]) || !has(&["M104"]);
         self.raw(g);
+        if !waits {
+            // It sets a temperature but never waits for it.
+            self.raw(format!("M109 S{}", f.nozzle_temperature_initial_layer));
+        }
         self.raw("; MACHINE_START_GCODE_END");
         self.restore();
         self.filament_start()?;
@@ -329,18 +342,67 @@ impl<'a> Writer<'a> {
     fn restore(&mut self) {
         self.raw(format!("G90\nG21\n{}\nG92 E0", if self.mc.use_relative_e_distances { "M83" } else { "M82" }));
     }
+    /// Adds user or profile G-code and undoes any change of positioning or extruder mode.
+    fn custom(&mut self, g: String) {
+        let modal = g.lines().any(|l| ["G90", "G91", "G92", "G20", "M82", "M83"].contains(&word(l)));
+        self.raw(g);
+        if modal {
+            self.restore();
+        }
+    }
+    /// Limits a lift to what the machine can reach, but never below the print.
+    fn ceil(&self, z: f64) -> f64 {
+        z.min((self.mc.printable_height - self.mc.z_offset.max(0.0)).max(self.map.top))
+    }
+    /// Goes straight up from wherever the head is, then across above everything printed.
+    fn above(&mut self, p: P2, over: f64) {
+        self.retract(true);
+        self.lost = false;
+        let z = self.ceil(self.map.top.max(over) + self.retraction().2.max(2.0)).max(over);
+        for (at, f, sync) in [([self.pos[0], self.pos[1], z], self.mc.machine_max_speed_z, 4), ([p.x, p.y, z], self.ps.travel_speed, 7)] {
+            self.push(at, 0.0, f, Role::Travel, 0.0, 0.0);
+            if let Some(Cmd::Move(m)) = self.cmds.last_mut() {
+                m.sync = sync;
+            }
+        }
+    }
+    /// Refuses toolpaths that leave the space the machine can print in.
+    fn bounds(&self, start: [f64; 3]) -> Result<()> {
+        let mc = self.mc;
+        let bed = crate::plan::bed_region(mc);
+        let grown = offset(&bed, 0.01);
+        let mut pos = start;
+        for c in &self.cmds {
+            let Cmd::Move(m) = c else { continue };
+            let (a, b) = (p2(pos[0], pos[1]), p2(m.to[0], m.to[1]));
+            let what = if m.role == Role::Travel { "A head movement".into() } else { format!("{} on layer {}", m.role.name(), m.layer + 1) };
+            let z = m.to[2] + mc.z_offset;
+            if !(z > 0.0 && z <= mc.printable_height + 0.01) {
+                return Err(Error::Slice(format!("{what} would go to a height of {z:.2} mm. This printer can use 0 to {:.0} mm. Check the model height, the Z offset and the layer settings.", mc.printable_height)));
+            }
+            // Travel only has to end inside; printing must stay inside all the way.
+            let n = if m.role == Role::Travel || mc.bed_exclude_area.is_empty() { 1 } else { a.dist(b).ceil().max(1.0) as usize };
+            if a.dist(b) > 1e-6 || m.sync & 3 != 0 {
+                if let Some(p) = (1..=n).map(|k| a.lerp(b, k as f64 / n as f64)).find(|&p| !p.x.is_finite() || !p.y.is_finite() || !contains(&grown, p)) {
+                    return Err(Error::Slice(format!("{what} would leave the usable build plate at X{:.1} Y{:.1}. Move or shrink the model, its brim, skirt or raft, or check positions set by hand.", p.x, p.y)));
+                }
+            }
+            pos = m.to;
+        }
+        Ok(())
+    }
     fn filament_start(&mut self) -> Result<()> {
         let f = self.fil();
         if f.enable_pressure_advance {
             self.raw(crate::calibrate::pa_command(self.mc, f.pressure_advance));
         }
         let g = self.render("Filament start", &f.filament_start_gcode.clone())?;
-        self.raw(g);
+        self.custom(g);
         Ok(())
     }
     fn end(&mut self) -> Result<()> {
         self.retract(false);
-        let z = (self.map.top.max(self.pos[2]) + 1.0).min(self.mc.printable_height.max(self.pos[2]));
+        let z = self.ceil(self.map.top.max(self.pos[2]) + 1.0);
         self.go([self.pos[0], self.pos[1], z], self.mc.machine_max_speed_z);
         self.facts.top_z = self.map.top;
         self.raw("; MACHINE_END_GCODE_START");
@@ -348,6 +410,11 @@ impl<'a> Writer<'a> {
         self.raw(g);
         let g = self.render("End", &self.mc.machine_end_gcode.clone())?;
         self.raw(g);
+        // End G-code usually turns off the active nozzle only.
+        if !self.mc.single_extruder_multi_material && !self.mc.is_bambu() && self.ps.color_change_mode == "auto" && self.facts.used.len() > 1 {
+            let off: Vec<String> = self.facts.used.iter().map(|s| format!("M104 T{} S0", s - 1)).collect();
+            self.raw(off.join("\n"));
+        }
         Ok(())
     }
 
@@ -469,18 +536,8 @@ impl<'a> Writer<'a> {
         let v = self.ps.travel_speed;
         if self.lost {
             // Straight up from wherever the head is, across above everything printed, then down.
-            self.lost = false;
-            self.retract(false);
-            let vz = self.mc.machine_max_speed_z;
-            let z = self.map.top.max(to[2]) + self.retraction().2.max(2.0);
-            let z = z.min(self.mc.printable_height.max(self.map.top.max(to[2]) + 0.2));
-            for (at, f, sync) in [([self.pos[0], self.pos[1], z], vz, 4), ([to[0], to[1], z], v, 7)] {
-                self.push(at, 0.0, f, Role::Travel, 0.0, 0.0);
-                if let Some(Cmd::Move(m)) = self.cmds.last_mut() {
-                    m.sync = sync;
-                }
-            }
-            self.go(to, vz);
+            self.above(b, to[2]);
+            self.go(to, self.mc.machine_max_speed_z);
             self.unretract();
             return;
         }
@@ -490,7 +547,7 @@ impl<'a> Writer<'a> {
         }
         let inside = outline.is_some_and(|o| self.ps.reduce_infill_retraction && o.contains(a) && o.contains(b) && !o.crosses(a, b));
         let hop = self.retraction().2;
-        let zmax = self.mc.printable_height.max(to[2]);
+        let zmax = self.ceil(f64::INFINITY).max(to[2]);
         let low = self.pos[2].max(to[2]);
         // On curved layers the straight line between two points can cut through a crest.
         let blocked = self.curved && d > 0.6 && !self.clear(a, b, self.pos[2], to[2]);
@@ -524,10 +581,14 @@ impl<'a> Writer<'a> {
 
     /// Whether the toolhead passes between two points without touching the print.
     fn clear(&self, a: P2, b: P2, za: f64, zb: f64) -> bool {
-        let t = self.mc.tool();
+        let mut t = self.mc.tool();
         // Half of what the final check tolerates.
         let slack = 0.4 * collide::tolerance(&t, self.ps.layer_height, self.plan.field.max_slope_deg);
-        let n = (a.dist(b) / 0.8).ceil().max(1.0) as usize;
+        // This grid is coarser than the one of the final check. Widen the tip by its error,
+        // or thin walls slip through here and are only caught there.
+        t.tip_radius += 0.35;
+        t.nozzle_radius = t.nozzle_radius.max(t.tip_radius);
+        let n = (a.dist(b) / 0.4).ceil().max(1.0) as usize;
         (0..=n).all(|k| {
             let u = k as f64 / n as f64;
             self.map.hit(a.lerp(b, u), za + (zb - za) * u, &t, slack).is_none()
@@ -656,11 +717,11 @@ impl<'a> Writer<'a> {
         self.facts.layer_z = l.z;
         self.facts.top_z = self.map.top.max(l.z);
         let g = self.render("Before layer change", &self.mc.before_layer_change_gcode.clone())?;
-        self.raw(g);
+        self.custom(g);
         self.cmds.push(Cmd::Layer(i as u32, l.z, l.layer.dz));
         let begin = self.cmds.len();
         let g = self.render("Layer change", &self.mc.layer_change_gcode.clone())?;
-        self.raw(g);
+        self.custom(g);
         if i == 1 {
             let (f, mut s) = (self.fil(), String::new());
             if f.nozzle_temperature != f.nozzle_temperature_initial_layer {
@@ -674,7 +735,7 @@ impl<'a> Writer<'a> {
         self.retraction = l.retraction.or(self.retraction);
         for g in &l.gcode {
             let g = self.render("Custom", g)?;
-            self.raw(format!("; CUSTOM_GCODE\n{g}"));
+            self.custom(format!("; CUSTOM_GCODE\n{g}"));
         }
         if let Some(m) = &l.pause {
             self.pause(m, None)?;
@@ -686,18 +747,32 @@ impl<'a> Writer<'a> {
             let mut s = self.slot;
             l.groups.iter().filter(|g| std::mem::replace(&mut s, g.slot) != g.slot).count()
         };
+        // Slices (top, thickness) that bring the tower level with this layer.
+        let mut slices: Vec<(f64, f64)> = vec![];
         if tower.is_some() {
-            self.tower_z += if i == 0 { l.layer.dz } else { l.layer.dz.min(self.ps.layer_height * 1.5) };
+            let (dz, rise) = (l.layer.dz, l.z - self.tower_z);
+            if rise >= dz * 0.5 {
+                let n = (rise / dz.max(self.mc.nozzle_diameter * 0.7) - 1e-6).ceil().max(1.0);
+                slices = (1..=n as usize).map(|j| (self.tower_z + rise * j as f64 / n, rise / n)).collect();
+            } else if changes > 0 {
+                // Curved layers can share a height; the new color still needs its purge.
+                slices = vec![(self.tower_z + dz, dz)];
+            }
+            self.tower_z = slices.last().map_or(self.tower_z, |s| s.0);
         }
+        let base = slices.len().saturating_sub(1);
         for g in &l.groups {
             if g.slot != self.slot {
                 self.change(g.slot, l)?;
-                if let Some(t) = &tower {
-                    self.tower(t, k, changes, l);
+                if let (Some(t), Some(&top)) = (&tower, slices.last()) {
+                    if k == 0 {
+                        slices[..base].iter().for_each(|&s| self.tower(t, 0, 0, l, s));
+                    }
+                    self.tower(t, k, changes, l, top);
                 }
                 k += 1;
             } else if let (Some(t), 0, 0) = (&tower, k, changes) {
-                self.tower(t, 0, 0, l);
+                slices.iter().for_each(|&s| self.tower(t, 0, 0, l, s));
             }
             for e in &g.paths {
                 self.label(e.object);
@@ -746,10 +821,9 @@ impl<'a> Writer<'a> {
     }
 
     /// Prime tower slice: frame plus dense bands for this layer's changes.
-    fn tower(&mut self, t: &crate::plan::Tower, k: usize, changes: usize, l: &PlanLayer) {
+    fn tower(&mut self, t: &crate::plan::Tower, k: usize, changes: usize, l: &PlanLayer, (top, h): (f64, f64)) {
         let w = self.plan.widths.support;
-        let h = l.layer.dz;
-        let flat = PlanLayer { layer: crate::field::Layer { curved: false, zeta: self.tower_z, dz: h }, groups: vec![], outline: vec![], pause: None, ..l.clone() };
+        let flat = PlanLayer { layer: crate::field::Layer { curved: false, zeta: top, dz: h }, lift: 0.0, groups: vec![], outline: vec![], pause: None, ..l.clone() };
         let r = t.rect;
         let s = walls::spacing(w, h);
         if k == 0 {
@@ -798,15 +872,18 @@ impl<'a> Writer<'a> {
             return self.filament_start();
         }
         self.retract(true);
-        let z = (self.map.top.max(self.pos[2]) + 1.0).min(self.mc.printable_height.max(self.pos[2]));
+        let z = self.ceil(self.map.top.max(self.pos[2]) + 1.0);
         self.go([self.pos[0], self.pos[1], z], self.mc.machine_max_speed_z);
         self.raw(g);
         self.facts.pos = self.pos;
         let c = self.render("Filament change", &self.mc.change_filament_gcode.clone())?;
-        let has_tool = c.lines().any(|x| x.trim_start().starts_with(&format!("T{}", to - 1)));
+        let has_tool = c.lines().any(|x| word(x) == format!("T{}", to - 1));
         let c = if has_tool { c } else { format!("{c}\nT{}", to - 1) };
         let secs = self.job.printer.raw.get("machine_load_filament_time").and_then(<f64 as crate::settings::Setting>::parse).unwrap_or(0.0)
             + self.job.printer.raw.get("machine_unload_filament_time").and_then(<f64 as crate::settings::Setting>::parse).unwrap_or(0.0);
+        // The change moves the head, and its last position is not known here.
+        self.lost = true;
+        let primes = c.lines().any(|l| matches!(word(l), "G0" | "G1") && l.split_whitespace().skip(1).any(|p| p.starts_with('E')));
         self.cmds.push(Cmd::Dwell(if secs > 0.0 { secs } else { 20.0 }, c));
         self.slot = to;
         self.facts.current = to;
@@ -818,8 +895,9 @@ impl<'a> Writer<'a> {
             self.raw(format!("M104 T{} S{}", from - 1, idle.max(0)));
         }
         self.raw(format!("M109 S{t}"));
-        // The change routine leaves the nozzle primed.
-        self.retracted = 0.0;
+        // A single nozzle leaves the change primed. A tool comes back as it was put away.
+        self.parked[from as usize - 1] = self.retracted;
+        self.retracted = if self.mc.single_extruder_multi_material || primes { 0.0 } else { self.parked[to as usize - 1] };
         self.tail.clear();
         self.filament_start()
     }
@@ -830,7 +908,7 @@ impl<'a> Writer<'a> {
         self.pauses += 1;
         self.retract(true);
         let back = self.pos;
-        let z = (self.map.top.max(self.pos[2]) + ps.manual_park_lift).min(mc.printable_height.max(self.map.top + 0.5));
+        let z = self.ceil(self.map.top.max(self.pos[2]) + ps.manual_park_lift);
         self.go([back[0], back[1], z], mc.machine_max_speed_z);
         let corner = park(mc, &self.plan.bbox);
         let px = if ps.manual_park_x >= 0.0 { ps.manual_park_x } else { corner.x };
@@ -841,25 +919,31 @@ impl<'a> Writer<'a> {
         let own = !t.lines().any(|l| l.trim_start().starts_with("M600"));
         if own && swap.is_some() && ps.manual_unload_length > 0.0 {
             // Short push first so the tip comes out clean.
-            self.raw(format!("G92 E0\nG1 E5 F300\nG1 E-{:.1} F1500\nG92 E0", ps.manual_unload_length));
+            let to = if mc.use_relative_e_distances { 0.0 } else { 5.0 } - ps.manual_unload_length;
+            self.raw(format!("G92 E0\nG1 E5 F300\nG1 E{to:.1} F1500\nG92 E0"));
         }
         let clean: String = msg.chars().filter(|c| !c.is_control() && *c != ';').collect();
         let mut g = format!("; {clean}\n; PAUSE_PRINTING\n");
         if !mc.is_bambu() {
             let _ = writeln!(g, "M117 {clean}");
         }
-        g += &self.render("Pause", &t)?;
+        let t = self.render("Pause", &t)?;
+        let prusa = mc.printer_model.contains("Prusa") || self.job.printer.raw.get("printer_settings_id").is_some_and(|v| v.to_string().contains("Prusa"));
+        if !crate::profiles::stops(&t, &mc.gcode_flavor, prusa, true) {
+            return Err(Error::Slice(format!("The pause G-code \"{}\" does not stop a printer with {} firmware, so the print would run on without the pause. Set the pause G-code to {}.", t.trim().replace('\n', " / "), mc.gcode_flavor, crate::profiles::pause_default(&mc.gcode_flavor, prusa))));
+        }
+        g += &t;
         self.lost = true;
         self.cmds.push(Cmd::Dwell(if swap.is_some() { 120.0 } else { 30.0 }, g));
         self.restore();
-        if let Some(s) = swap {
-            let f = &self.job.filaments[s as usize - 1].settings;
+        {
+            let f = &self.job.filaments[swap.unwrap_or(self.slot) as usize - 1].settings;
             let t = if self.layer == 0 { f.nozzle_temperature_initial_layer } else { f.nozzle_temperature };
             let mut g = format!("M109 S{t}\n");
-            if own && ps.manual_purge_length > 0.0 {
+            if own && swap.is_some() && ps.manual_purge_length > 0.0 {
                 let r = self.retraction().0;
                 let v = (f.filament_max_volumetric_speed * 0.5 / area_of(f) * 60.0).min(600.0);
-                let _ = writeln!(g, "; purge\nG1 E{:.2} F{v:.0}\nG4 P2000\nG1 E-{r:.2} F{:.0}\nG92 E0", ps.manual_purge_length, self.retraction().1 * 60.0);
+                let _ = writeln!(g, "; purge\nG1 E{:.2} F{v:.0}\nG4 P2000\nG1 E{:.2} F{:.0}\nG92 E0", ps.manual_purge_length, if mc.use_relative_e_distances { 0.0 } else { ps.manual_purge_length } - r, self.retraction().1 * 60.0);
                 self.retracted = r;
             }
             self.raw(g);
@@ -991,25 +1075,25 @@ fn emit(w: &Writer, start: [f64; 3], t: &[f64], prep: f64, sum: &Summary) -> Str
     let _ = writeln!(o, "; max_z_height: {:.2}\n; filament: {}\n; HEADER_BLOCK_END\n", w.plan.layers.last().map_or(0.0, |l| l.z), sum.filament.iter().map(|u| u.slot.to_string()).collect::<Vec<_>>().join(","));
     let _ = writeln!(o, "; CONFIG_BLOCK_START");
     for (k, v) in mc.to_map().into_iter().chain(ps.to_map()) {
-        let _ = writeln!(o, "; {k} = {}", v.as_str().map(|s| s.replace('\n', "\\n")).unwrap_or_else(|| v.to_string()));
+        let _ = writeln!(o, "; {k} = {}", v.as_str().map(clean).unwrap_or_else(|| v.to_string()));
     }
     // Keys that other tools read from sliced files.
     let raw = |r: &crate::profiles::Raw, k: &str| -> Option<String> {
-        r.get(k).map(|v| match v {
+        r.get(k).map(|v| clean(&match v {
             serde_json::Value::Array(a) => a.iter().map(|x| x.as_str().map_or_else(|| x.to_string(), String::from)).collect::<Vec<_>>().join(","),
             serde_json::Value::String(s) => s.clone(),
             v => v.to_string(),
-        })
+        }))
     };
     let area = raw(&w.job.printer.raw, "printable_area").unwrap_or_else(|| {
         let (x, y) = (mc.bed_origin_x, mc.bed_origin_y);
         format!("{x}x{y},{}x{y},{}x{},{x}x{}", x + mc.bed_x, x + mc.bed_x, y + mc.bed_y, y + mc.bed_y)
     });
     let _ = writeln!(o, "; printable_area = {area}");
-    let _ = writeln!(o, "; printer_settings_id = {}", raw(&w.job.printer.raw, "printer_settings_id").unwrap_or_else(|| mc.printer_model.clone()));
+    let _ = writeln!(o, "; printer_settings_id = {}", raw(&w.job.printer.raw, "printer_settings_id").unwrap_or_else(|| clean(&mc.printer_model)));
     let _ = writeln!(o, "; print_settings_id = {}", raw(&w.job.process.raw, "print_settings_id").unwrap_or_else(|| "SliceNP".into()));
     for (k, _) in Filament::default().to_map() {
-        let v: Vec<String> = fils.iter().map(|f| f.to_map()[&k].clone()).map(|v| v.as_str().map(|s| s.replace('\n', "\\n")).unwrap_or_else(|| v.to_string())).collect();
+        let v: Vec<String> = fils.iter().map(|f| f.to_map()[&k].clone()).map(|v| v.as_str().map(clean).unwrap_or_else(|| v.to_string())).collect();
         let _ = writeln!(o, "; {k} = {}", v.join(";"));
     }
     let _ = writeln!(o, "; CONFIG_BLOCK_END\n\n; EXECUTABLE_BLOCK_START\nM73 P0 R{}", (total / 60.0).round());
@@ -1214,6 +1298,14 @@ fn arc(cmds: &[Cmd], i: usize, from: [f64; 3], tol: f64) -> Option<(usize, P2, b
 }
 
 /// Whether raw G-code can leave the head somewhere else.
+fn word(l: &str) -> &str {
+    l.split(';').next().unwrap_or("").split_whitespace().next().unwrap_or("")
+}
+/// Keeps a value on its comment line: a line break would start a command.
+fn clean(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\n', "\\n").chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
 fn moves(s: &str) -> bool {
     s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with(';')).any(|l| {
         let w = l.split_whitespace().next().unwrap_or("");

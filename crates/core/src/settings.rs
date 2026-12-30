@@ -449,7 +449,7 @@ impl Process {
             .np_poly
             .split(',')
             .filter(|s| !s.trim().is_empty())
-            .map(|s| s.trim().parse::<f64>().map_err(|_| crate::Error::Config(format!("Freeform coefficient '{}' is not a number.", s.trim()))))
+            .map(|s| s.trim().parse::<f64>().ok().filter(|x| x.is_finite()).ok_or_else(|| crate::Error::Config(format!("Freeform coefficient '{}' is not a number.", s.trim()))))
             .collect::<crate::Result<Vec<_>>>()?;
         Ok(crate::field::FieldSpec {
             mode,

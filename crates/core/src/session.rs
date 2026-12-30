@@ -16,7 +16,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -76,6 +76,8 @@ pub struct Session {
     state: Mutex<State>,
     progress: Mutex<(String, f64)>,
     cancel: AtomicBool,
+    /// Counts project edits, so a slice that finishes late is not taken for the current one.
+    edits: AtomicU64,
     /// One slice or analysis at a time.
     busy: Mutex<()>,
 }
@@ -182,7 +184,7 @@ impl Session {
             pack_errors.extend(e);
             catalog.user = store.into();
         }
-        let s = Session { catalog, pack_errors, state: Default::default(), progress: Default::default(), cancel: AtomicBool::new(false), busy: Mutex::new(()) };
+        let s = Session { catalog, pack_errors, state: Default::default(), progress: Default::default(), cancel: AtomicBool::new(false), edits: AtomicU64::new(0), busy: Mutex::new(()) };
         {
             let mut st = lock(&s.state);
             st.next = 1;
@@ -312,14 +314,26 @@ impl Session {
         }
         let r = self.project(&st)?;
         st.output = None;
-        *lock(&self.state) = st;
+        self.replace(st);
         Ok(r)
+    }
+    fn replace(&self, st: State) {
+        let mut s = lock(&self.state);
+        *s = st;
+        self.edits.fetch_add(1, Ordering::SeqCst);
+    }
+    /// Presets changed, so the last result may no longer match them.
+    fn stale(&self) {
+        lock(&self.state).output = None;
+        self.edits.fetch_add(1, Ordering::SeqCst);
     }
 
     fn edit<T>(&self, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
         let mut st = lock(&self.state);
-        let r = f(&mut st)?;
+        // Even a failed edit may have changed something.
         st.output = None;
+        self.edits.fetch_add(1, Ordering::SeqCst);
+        let r = f(&mut st)?;
         Ok(r)
     }
 
@@ -384,6 +398,7 @@ impl Session {
     }
 
     fn slice(&self) -> Result<Value> {
+        let edits = self.edits.load(Ordering::SeqCst);
         let st = lock(&self.state).clone();
         let mut job = self.job(&st)?;
         let auto = if job.process.settings.np_auto_strength {
@@ -406,7 +421,11 @@ impl Session {
             Ok((job, o))
         })?;
         let s = json!(out.summary);
-        lock(&self.state).output = Some(Arc::new((job, out)));
+        let mut st = lock(&self.state);
+        if self.edits.load(Ordering::SeqCst) != edits {
+            return Err(bad("The project changed while it was being sliced. Slice it again."));
+        }
+        st.output = Some(Arc::new((job, out)));
         Ok(s)
     }
     fn output(&self) -> Result<Arc<(Job, Output)>> {
@@ -578,7 +597,7 @@ impl Session {
                 let mut st = lock(&self.state).clone();
                 (st.items, st.changes, st.case, st.output) = (vec![], vec![], None, None);
                 let r = self.project(&st)?;
-                *lock(&self.state) = st;
+                self.replace(st);
                 Ok(r)
             }
             "project.get" => self.project(&lock(&self.state).clone()),
@@ -751,6 +770,9 @@ impl Session {
             let over = if a.filaments == st.filaments { a.over.filaments.clone() } else { vec![] };
             let printer = st.over.printer.clone();
             *st = State { printer: st.printer.clone(), filaments: st.filaments.clone(), over: Overrides { printer, filaments: over, process: a.over.process.clone() }, process: if a.printer == st.printer { a.process.clone() } else { st.process.clone() }, ..*a };
+            // Sliced before the test print, maybe for another printer.
+            st.output = None;
+            self.edits.fetch_add(1, Ordering::SeqCst);
         }
         self.project(&st)
     }
@@ -781,7 +803,7 @@ impl Session {
         let mut r = self.project(&st)?;
         r["guide"] = json!(t.guide);
         r["calibrating"] = json!(true);
-        *lock(&self.state) = st;
+        self.replace(st);
         Ok(r)
     }
 
@@ -827,7 +849,7 @@ impl Session {
             }
         }
         let r = self.project(&st)?;
-        *lock(&self.state) = st;
+        self.replace(st);
         Ok(r)
     }
     /// Replaces a user preset by its base plus overrides wherever the project uses it.
@@ -931,6 +953,7 @@ impl Session {
                 generic = false;
             }
         }
+        self.stale();
         Ok(json!({"imported": done, "skipped": skipped, "notes": notes}))
     }
 
@@ -976,7 +999,7 @@ impl Session {
             st.next += 1;
         }
         let r = self.project(&st)?;
-        *lock(&self.state) = st;
+        self.replace(st);
         Ok(r)
     }
 }
