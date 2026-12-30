@@ -63,6 +63,17 @@ impl Default for PrintFacts {
 /// Values used by templates whose profile does not set the key.
 const DEFAULTS: &[(&str, &str)] = &[
     ("activate_air_filtration", "0"),
+    ("chamber_minimal_temperature", "0"),
+    ("filament_flush_volumetric_speed", "0"),
+    ("filament_multitool_ramming", "0"),
+    ("filament_notes", ""),
+    ("filament_tower_interface_purge_volume", "0"),
+    ("idle_temperature", "0"),
+    ("long_retractions_when_cut", "0"),
+    ("required_nozzle_HRC", "0"),
+    ("retraction_distances_when_cut", "18"),
+    ("standby_temperature_delta", "-5"),
+    ("support_air_filtration", "0"),
 ];
 
 fn put(v: &mut Vars, k: &str, x: impl Into<Val>) {
@@ -267,6 +278,12 @@ pub fn base_vars(printer: &Preset<Printer>, process: &Preset<Process>, filaments
         }
     }
 
+    for (alias, k) in [("retract_length", "retraction_length"), ("retract_speed", "retraction_speed")] {
+        if let Some(x) = v.get(k).cloned() {
+            put(&mut v, alias, x);
+        }
+    }
+
     let per = |g: &dyn Fn(&Preset<Filament>, &Raw) -> Val| Val::List(filaments.iter().zip(&fl).map(|(a, b)| g(a, b)).collect());
     let ints = |g: fn(&Filament) -> i64| Val::List(filaments.iter().map(|x| Val::Int(g(&x.settings))).collect());
     let used: Vec<u8> = if f.used.is_empty() { vec![f.initial.max(1)] } else { f.used.clone() };
@@ -328,7 +345,28 @@ pub fn base_vars(printer: &Preset<Printer>, process: &Preset<Process>, filaments
     put(&mut v, "nozzle_diameter_at_nozzle_id", nozzle);
     let types = v.get("default_nozzle_volume_type").cloned().unwrap_or(Val::Str("Standard".into()));
     put(&mut v, "nozzle_volume_types", types.clone());
-    put(&mut v, "nozzle_volume_type", types);
+    let code = |t: &Val| Val::Int(matches!(t, Val::Str(s) if s == "High Flow") as i64);
+    put(
+        &mut v,
+        "nozzle_volume_type",
+        match &types {
+            Val::List(l) => Val::List(l.iter().map(code).collect()),
+            t => code(t),
+        },
+    );
+    // Templates compare lift types by number.
+    if let Some(Val::List(l)) = v.get_mut("z_hop_types") {
+        for x in l {
+            if let Val::Str(s) = x {
+                *x = Val::Int(["Auto Lift", "Normal Lift", "Slope Lift", "Spiral Lift"].iter().position(|t| t == s).unwrap_or(0) as i64);
+            }
+        }
+    }
+    let ids = per(&|x, m| match text(m, "filament_id") {
+        t if t.is_empty() => crate::threemf::filament_id(&x.settings.filament_type).into(),
+        t => t.into(),
+    });
+    put(&mut v, "filament_ids", ids);
     put(&mut v, "filament_map", (1..=n_fil).map(|s| ext(s as u8) as i64 + 1).collect::<Vec<_>>());
     // Indexed by the number the firmware gives each nozzle.
     let physical = |e: usize| printer_at(&pr, "physical_extruder_map", e).and_then(number).map_or(e, |x| x as usize);
@@ -453,6 +491,27 @@ pub fn update(v: &mut Vars, printer: &Preset<Printer>, process: &Preset<Process>
     put(v, "y_after_toolchange", f.pos[1]);
     put(v, "z_after_toolchange", f.pos[2].max(top));
     put(v, "extruded_weight_total", f.extruded_g);
+    put(v, "position", f.pos.to_vec());
+    put(v, "zhop", (f.pos[2] - top).max(0.0));
+    put(v, "e_retracted", vec![0.0; 256]);
+    put(v, "e_restart_extra", vec![0.0; 256]);
+    // Per-slot volume is only known before anything is printed.
+    if f.extruded_g == 0.0 {
+        put(v, "extruded_volume", vec![0.0; filaments.len().max(1)]);
+    } else {
+        v.remove("extruded_volume");
+    }
+    // Bed-slinger limit: the frame can only push so much mass.
+    let limit = match printer.raw.get("machine_max_acceleration_y") {
+        Some(Value::Array(a)) => a.iter().filter_map(number).fold(f64::INFINITY, f64::min),
+        x => x.and_then(number).unwrap_or(f64::INFINITY),
+    };
+    let limit = if limit.is_finite() { limit } else { printer.settings.machine_max_acceleration_y };
+    let mass = match (num(&printer.raw, "machine_max_force_Y"), num(&printer.raw, "machine_bed_mass_Y")) {
+        (Some(n), Some(m)) if n > 0.0 && m > 0.0 => n * 1e6 / (m + f.extruded_g),
+        _ => f64::INFINITY,
+    };
+    put(v, "curr_y_acceleration_limit", limit.min(mass));
     put(v, "toolchange_count", f.change_index as i64 + 1);
 
     let (ec, en) = (extruder_of(printer, process, cur), extruder_of(printer, process, new));

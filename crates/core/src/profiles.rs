@@ -58,7 +58,7 @@ impl Pack {
                     };
                     let kind = m.get("type").and_then(Value::as_str).unwrap_or("").to_string();
                     let Some(n) = m.get("name").and_then(Value::as_str).map(String::from) else { continue };
-                    ["from", "setting_id", "filament_id", "description", "thumbnails", "name"].iter().for_each(|k| {
+                    ["from", "setting_id", "description", "thumbnails", "name"].iter().for_each(|k| {
                         m.remove(*k);
                     });
                     match kind.as_str() {

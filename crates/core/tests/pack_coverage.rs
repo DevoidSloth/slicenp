@@ -3,7 +3,7 @@
 use slicenp_core::geom::{p2, BBox2};
 use slicenp_core::profiles::{Catalog, PrinterRef};
 use slicenp_core::startvars::{base_vars, update, PrintFacts};
-use slicenp_core::template::render;
+use slicenp_core::template::{render_keep, Vars};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
@@ -20,6 +20,23 @@ fn catalog() -> Option<Catalog> {
 }
 fn pack_printers(c: &Catalog) -> Vec<PrinterRef> {
     c.printers().into_iter().filter(|p| p.id.starts_with("orca/")).collect()
+}
+
+/// Names a template reads, in untaken branches too.
+fn names(src: &str) -> Vec<String> {
+    let word = regex_lite::Regex::new(r#""[^"]*"|=~\s*/[^/]*/|[A-Za-z_]\w*\s*\(?"#).unwrap();
+    let local = regex_lite::Regex::new(r"(?:local|global)\s+(\w+)").unwrap();
+    let own: Vec<&str> = local.captures_iter(src).map(|c| c.get(1).unwrap().as_str()).collect();
+    const WORDS: [&str; 13] = ["if", "elsif", "else", "endif", "then", "and", "or", "not", "true", "false", "local", "global", "nil"];
+    let mut out = vec![];
+    for block in src.split('{').skip(1).filter_map(|b| b.split_once('}')).map(|b| b.0) {
+        for w in word.find_iter(block).map(|m| m.as_str().trim()).filter(|w| !w.starts_with(['"', '=']) && !w.ends_with('(')) {
+            if !WORDS.contains(&w) && !own.contains(&w) {
+                out.push(w.to_string());
+            }
+        }
+    }
+    out
 }
 
 fn facts(bed: BBox2, slots: usize) -> PrintFacts {
@@ -112,36 +129,39 @@ fn every_template_renders() {
             let filaments = vec![one.clone(); n];
             let mut f = facts(bed, n);
             let mut v = base_vars(&printer, &process, &filaments, &f);
-            let mut go = |v: &_, name: &str, src: &str| {
+            let mut go = |v: &mut Vars, name: &str, src: &str| {
                 count += 1;
-                let e = match render(src, v) {
+                for w in names(src).into_iter().filter(|w| !v.contains_key(w)) {
+                    bad.entry(format!("{name}: '{w}' is unknown in some branch")).or_default().push(r.id.clone());
+                }
+                let e = match render_keep(src, v) {
                     Err(e) => e.to_string(),
-                    Ok(o) => match o.lines().map(|l| l.split(';').next().unwrap()).find(|l| (l.starts_with('G') || l.starts_with('M')) && (l.contains(['{', '}', '[', ']']) || l.contains("nil"))) {
+                    Ok(o) => match o.lines().map(|l| l.split(';').next().unwrap()).find(|l| (l.starts_with('G') || l.starts_with('M')) && (l.contains(['{', '}', '[', ']']) || l.contains("Snil"))) {
                         Some(l) => format!("left in output: {l}"),
                         None => return,
                     },
                 };
                 bad.entry(format!("{name}: {}", e.split(": ").last().unwrap())).or_default().push(format!("{} ({n})", r.id));
             };
-            go(&v, "start", &p.machine_start_gcode);
+            go(&mut v, "start", &p.machine_start_gcode);
             for x in &filaments {
-                go(&v, "filament_start", &x.settings.filament_start_gcode);
+                go(&mut v, "filament_start", &x.settings.filament_start_gcode);
             }
             (f.layer_num, f.layer_z, f.top_z) = (9, 2.0, 2.5);
             update(&mut v, &printer, &process, &filaments, &f);
-            go(&v, "before_layer", &p.before_layer_change_gcode);
-            go(&v, "layer", &p.layer_change_gcode);
-            go(&v, "pause", &p.machine_pause_gcode);
+            go(&mut v, "before_layer", &p.before_layer_change_gcode);
+            go(&mut v, "layer", &p.layer_change_gcode);
+            go(&mut v, "pause", &p.machine_pause_gcode);
             if n == 2 {
                 f.next = 2;
                 update(&mut v, &printer, &process, &filaments, &f);
-                go(&v, "change", &p.change_filament_gcode);
+                go(&mut v, "change", &p.change_filament_gcode);
                 (f.current, f.next) = (2, 0);
             }
             (f.layer_num, f.layer_z, f.top_z) = (99, 20.0, 20.0);
             update(&mut v, &printer, &process, &filaments, &f);
-            go(&v, "filament_end", &one.settings.filament_end_gcode);
-            go(&v, "end", &p.machine_end_gcode);
+            go(&mut v, "filament_end", &one.settings.filament_end_gcode);
+            go(&mut v, "end", &p.machine_end_gcode);
         }
     }
     println!("{count} templates for {} printers", ps.len());
