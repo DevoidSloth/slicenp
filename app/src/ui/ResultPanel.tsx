@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Crosshair, Eye, EyeOff, TriangleAlert } from "lucide-react";
 import type { Vec3 } from "../api/types";
 import { pickExport } from "../api/files";
 import { duration, plural, roleName, trim } from "../format";
+import { loadTested, useTested } from "../tested";
 import { exportTo, setTab, slotColor, useStore, type ColorBy, native, openInBambuConnect } from "../store";
 import { SendDialog } from "./SendDialog";
 import { featureColor, RAMP_CSS } from "../three/colors";
@@ -89,6 +90,12 @@ function Legend({ range }: { range: Range | null }) {
 export function ResultPanel({ range, onLook, thumbnail }: { range: Range | null; onLook: (p: Vec3) => void; thumbnail: () => string | undefined }) {
   const { summary: s, preview, stale, project, busy } = useStore();
   const [sending, setSending] = useState(false);
+  const model = String(project.resolved.printer.printer_model);
+  const tested = useTested(model);
+  const sliced = !!s;
+  useEffect(() => {
+    if (sliced) void loadTested();
+  }, [sliced]);
   if (!s || !preview)
     return (
       <aside className="right" aria-label="Slicing result">
@@ -197,6 +204,7 @@ export function ResultPanel({ range, onLook, thumbnail }: { range: Range | null;
         <Legend range={range} />
       </div>
       <div className="right-foot">
+        {!tested && <p className="hint">SliceNP is not yet tested on the {model}. Stay with the printer for the first print.</p>}
         <Tip text={blocked || undefined}>
           <button type="button" className="button strong" disabled={!!blocked} onClick={() => void save()}>
             Export {bambu ? "print file" : "G-code"}

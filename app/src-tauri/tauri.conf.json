@@ -12,7 +12,7 @@
   "app": {
     "windows": [{ "title": "SliceNP", "width": 1440, "height": 900, "minWidth": 1100, "minHeight": 660, "center": true }],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://raw.githubusercontent.com"
     }
   },
   "bundle": {

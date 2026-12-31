@@ -25,6 +25,7 @@
 
 > [!IMPORTANT]
 > **Early software.** The code is tested; the prints are not. Nobody has verified it on real printers yet.
+> If you try it, please add your printer to [Tested printers](TESTED_PRINTERS.md).
 > Read [Before your first curved print](#before-your-first-curved-print).
 
 ## See it work

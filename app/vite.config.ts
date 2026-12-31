@@ -11,6 +11,8 @@ export default defineConfig({
     port: 5183,
     strictPort: true,
     proxy: { "/rpc": { target: engine, configure: (p) => p.on("error", () => {}) } },
+    // The tested printer list lives at the top of the repository.
+    fs: { allow: [".."] },
     watch: { ignored: ["**/src-tauri/**"] },
   },
   build: { target: ["es2022", "chrome111", "safari16.4"], chunkSizeWarningLimit: 1500 },

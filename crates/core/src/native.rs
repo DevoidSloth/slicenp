@@ -185,3 +185,16 @@ pub fn printer(vendor: &str, model: &str, nozzle: f64) -> Option<Printer> {
         ..Printer::default()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    /// The app looks printers up by this exact name, so a missing or misspelled line would never count.
+    #[test]
+    fn tested_list_names_every_printer() {
+        let text = include_str!("../../../TESTED_PRINTERS.md");
+        let listed: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("- [ ] ").or(l.strip_prefix("- [x] "))).collect();
+        for (v, m) in super::list() {
+            assert_eq!(listed.iter().filter(|l| **l == format!("{v} {m}")).count(), 1, "{v} {m} in TESTED_PRINTERS.md");
+        }
+    }
+}
