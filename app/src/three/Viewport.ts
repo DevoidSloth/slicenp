@@ -795,6 +795,10 @@ export class Viewport {
       m.setMatrixAt(n++, mat.makeTranslation(pos[i * 3] + disp[i * 3] * s.deform, pos[i * 3 + 1] + disp[i * 3 + 1] * s.deform, pos[i * 3 + 2] + disp[i * 3 + 2] * s.deform));
     }
     m.count = n;
+    // Exaggerated bending can push the part through the plate, which would hide it.
+    let low = 0;
+    for (let i = 2; i < pos.length; i += 3) low = Math.min(low, pos[i] + disp[i] * s.deform - voxel / 2);
+    m.position.z = -low;
     m.instanceColor = new THREE.InstancedBufferAttribute(colors, 3);
     m.frustumCulled = false;
     this.cloud = m;
