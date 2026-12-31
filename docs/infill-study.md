@@ -257,6 +257,28 @@ The weakest spot sets the strength, and one shape suits that spot. Changing shap
 also need a transition of uneven thickness, and the first layer is always flat. We did not build it. For looks it is
 useful, and that exists: `top_surface` prints a flat body that ends in curved layers.
 
+## Could an irregular layer shape beat the presets?
+
+Every voxel was given its own best layer direction, as if neighboring layers did not have
+to fit together. No printable shape can beat that under the same stresses, so it bounds
+what is left to gain. Safety factors for PLA with default settings:
+
+| Part | Flat | Best preset or freeform found | Bound, slopes to 20° | Bound, slopes to 45° |
+|---|---|---|---|---|
+| Column, pulled | 0.85 | 0.95 (cone) | 0.95 | 1.06 |
+| Column, bent | 2.78 | 3.00 (cone) | 3.02 | 4.08 |
+| Block, sheared | 1.41 | 1.51 (freeform) | 1.52 | 2.03 |
+| Lever | 1.02 | 1.05 (wave) | 1.06 | 1.06 |
+| Bracket | 1.54 | 1.56 (wave) | 1.75 | 1.92 |
+| Wide dome, pressed | 7.92 | 8.15 (cone) | 8.71 | 8.71 |
+
+Up to 20° the search is within about 1% of the bound on four parts, and at most 12% and 7%
+below it on the other two. Whether a printable shape reaches those bounds is unknown. The
+larger prize is steeper slopes, which need more nozzle clearance. Stresses come from the
+flat solve, and directions were sampled every 5° of slope and 15° around.
+
+Reproduce: `cargo test -p slicenp-core --lib -- --ignored --nocapture ideal_layer`
+
 ## How far to trust the numbers
 
 **Mesh.** Halving the voxels, at 25% density on a 14 mm block:

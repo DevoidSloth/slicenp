@@ -284,7 +284,7 @@ fn evolve(bounds: &[(f64, f64)], seeds: &[Vec<f64>], pop: usize, gens: usize, ct
 }
 
 /// Strongest reachable layer shape for a given stress field.
-fn best_shape(setup: &Setup, stresses: &Cases, base: &FieldSpec, ctl: &Control) -> Result<FieldSpec> {
+pub(super) fn best_shape(setup: &Setup, stresses: &Cases, base: &FieldSpec, ctl: &Control) -> Result<FieldSpec> {
     let screen = stresses.prune();
     let score = |s: &FieldSpec| -> f64 {
         let f = build_field(setup, s);

@@ -125,6 +125,10 @@ optimizer recommends flat layers unless a curve gains more than 3%.
 Download the installer for Windows or macOS from [Releases](https://github.com/DevoidSloth/slicenp/releases).
 Windows may warn about an unknown publisher: choose More info, then Run anyway.
 
+SliceNP checks for updates when it starts and installs one only when you say so. To check yourself, use
+Help, Check for updates; on macOS it is also in the SliceNP menu. Version 0.1.0 has no updater, so install
+0.1.1 or later by hand once.
+
 To build from source you need [Rust](https://rustup.rs) and Node 20 or later:
 
 ```sh

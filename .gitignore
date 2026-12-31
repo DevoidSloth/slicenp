@@ -10,3 +10,6 @@ dist/
 # Optional third-party profile packs (built locally, never committed)
 /packs/
 /.claude/
+
+# Output of scripts/release.mjs
+/dist-release/

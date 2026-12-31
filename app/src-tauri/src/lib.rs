@@ -46,6 +46,12 @@ fn open_packs_dir(app: AppHandle) -> Result<(), String> {
     app.opener().open_path(d.to_string_lossy(), None::<&str>).map_err(|e| format!("Cannot open {}: {e}", d.display()))
 }
 
+/// Starts the version that an update just installed.
+#[tauri::command]
+fn restart(app: AppHandle) {
+    app.request_restart();
+}
+
 fn bambu_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let d = app.path().temp_dir().map_err(|e| e.to_string())?.join("SliceNP");
     std::fs::create_dir_all(&d).map_err(|e| format!("Cannot create {}: {e}", d.display()))?;
@@ -89,8 +95,18 @@ fn open_files(app: &AppHandle, files: impl IntoIterator<Item = PathBuf>) {
     let _ = app.emit("open-files", ());
 }
 
+/// The standard menu bar with "Check for Updates" where Mac apps keep it, below About.
+#[cfg(target_os = "macos")]
+fn mac_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem};
+    let menu = Menu::default(app)?;
+    if let Some(first) = menu.items()?.first().and_then(|m| m.as_submenu()) {
+        first.insert(&MenuItem::with_id(app, "updates", "Check for Updates…", true, None::<&str>)?, 1)?;
+    }
+    Ok(menu)
+}
+
 pub fn run() {
-    #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut builder = tauri::Builder::default();
     #[cfg(any(windows, target_os = "linux"))]
     {
@@ -103,9 +119,18 @@ pub fn run() {
             }
         }));
     }
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.menu(mac_menu).on_menu_event(|app, e| {
+            if e.id() == "updates" {
+                let _ = app.emit("check-updates", ());
+            }
+        });
+    }
     builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Opened::default())
         .setup(|app| {
             // Packs are only shipped when built with tauri.packs.conf.json. The user's own come from the settings folder.
@@ -115,7 +140,7 @@ pub fn run() {
             open_files(app.handle(), std::env::args_os().skip(1).map(PathBuf::from));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![rpc, take_opened_files, bambu_temp, bambu_open, packs_dir, open_packs_dir])
+        .invoke_handler(tauri::generate_handler![rpc, take_opened_files, bambu_temp, bambu_open, packs_dir, open_packs_dir, restart])
         .build(tauri::generate_context!())
         .expect("SliceNP could not start")
         .run(|_app, _event| {

@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CircleHelp, FilePlus, FlaskConical, FolderOpen, Moon, Redo2, Save, SunMedium, SunMoon, Undo2, X } from "lucide-react";
+import { ChevronDown, FilePlus, FlaskConical, FolderOpen, Moon, Redo2, Save, SunMedium, SunMoon, Undo2, X } from "lucide-react";
 import type { Level, Vec3 } from "./api/types";
 import { onFiles, pickModels, pickProject, pickSaveProject } from "./api/files";
 import { arrange, cancel, dismiss, duplicate, editLoads, loadModels, native, newProject, openProject, orient, redo, remove, saveProject, select, setMode, setTab, setTheme, setTool, setTransform, slice, start, undo, useStore, type Tab, type Theme } from "./store";
 import type { Range } from "./three/Beads";
 import type { Viewport } from "./three/Viewport";
 import { CalibrationDialog } from "./ui/Calibration";
-import { IconButton, Segmented } from "./ui/controls";
+import { IconButton, Popover, Segmented } from "./ui/controls";
 import { Dialog } from "./ui/Dialog";
 import { LayerRail } from "./ui/LayerRail";
 import { LeftPanel } from "./ui/LeftPanel";
@@ -15,6 +15,8 @@ import { PlateView } from "./ui/PlateView";
 import { PresetsDialog } from "./ui/Presets";
 import { ResultPanel } from "./ui/ResultPanel";
 import { StrengthPanel } from "./ui/StrengthPanel";
+import { UpdateDialog } from "./ui/UpdateDialog";
+import { checkForUpdate, dismissUpdate, onUpdateMenu, startUpdates, useUpdate } from "./update";
 
 const mac = /mac/i.test(navigator.platform);
 const CTRL = mac ? "⌘" : "Ctrl+";
@@ -49,9 +51,39 @@ const THEMES: Record<Theme, [Theme, typeof Moon, string]> = {
   dark: ["system", Moon, "Dark theme"],
 };
 
-function TopBar({ onHelp, onCalibrate, onNew }: { onNew: () => void; onHelp: () => void; onCalibrate: () => void }) {
+function HelpMenu({ onHelp, onUpdate }: { onHelp: () => void; onUpdate: () => void }) {
+  const [anchor, setAnchor] = useState<DOMRect | null>(null);
+  const version = useUpdate((s) => s.version);
+  const pick = (f: () => void) => () => {
+    setAnchor(null);
+    f();
+  };
+  return (
+    <>
+      <button type="button" className="menu-button" aria-haspopup="dialog" aria-expanded={!!anchor} onClick={(e) => setAnchor(e.currentTarget.getBoundingClientRect())}>
+        Help <ChevronDown size={14} />
+      </button>
+      {anchor && (
+        <Popover anchor={anchor} label="Help" className="menu" onClose={() => setAnchor(null)}>
+          <button type="button" onClick={pick(onHelp)}>
+            Keyboard shortcuts <kbd>?</kbd>
+          </button>
+          {native && (
+            <button type="button" onClick={pick(onUpdate)}>
+              Check for updates
+            </button>
+          )}
+          {version && <p>SliceNP {version}</p>}
+        </Popover>
+      )}
+    </>
+  );
+}
+
+function TopBar({ onHelp, onCalibrate, onNew, onUpdate }: { onUpdate: () => void; onNew: () => void; onHelp: () => void; onCalibrate: () => void }) {
   const { tab, mode, theme, undo: u, redo: r, busy } = useStore();
   const [next, Icon, name] = THEMES[theme];
+  const update = useUpdate((s) => s.update);
   return (
     <header className="top">
       <div className="top-left">
@@ -88,6 +120,11 @@ function TopBar({ onHelp, onCalibrate, onNew }: { onNew: () => void; onHelp: () 
         ))}
       </nav>
       <div className="top-right">
+        {update && (
+          <button type="button" className="button update-button" onClick={onUpdate}>
+            Update to {update.version}
+          </button>
+        )}
         <Segmented
           label="How many settings to show"
           value={mode}
@@ -97,9 +134,7 @@ function TopBar({ onHelp, onCalibrate, onNew }: { onNew: () => void; onHelp: () 
         <IconButton label={name} onClick={() => setTheme(next)}>
           <Icon size={16} />
         </IconButton>
-        <IconButton label="Keyboard shortcuts" keys="?" onClick={onHelp}>
-          <CircleHelp size={16} />
-        </IconButton>
+        <HelpMenu onHelp={onHelp} onUpdate={onUpdate} />
       </div>
     </header>
   );
@@ -238,8 +273,14 @@ export function App() {
   const [help, setHelp] = useState(false);
   const [calibrating, setCalibrating] = useState(false);
   const [asking, setAsking] = useState(false);
+  const [updating, setUpdating] = useState(false);
   const [dropping, setDropping] = useState(false);
   const openHelp = useCallback(() => setHelp(true), []);
+  const openUpdates = useCallback(() => {
+    setUpdating(true);
+    if (!useUpdate.getState().update) void checkForUpdate();
+  }, []);
+  useEffect(() => onUpdateMenu(openUpdates), [openUpdates]);
   const look = useCallback((p: Vec3) => view.current?.lookAt(p), []);
   const thumbnail = useCallback(() => view.current?.thumbnail(512), []);
   const showHeight = useCallback((z: number | null) => view.current?.showHeight(useStore.getState().tab === "prepare" ? z : null), []);
@@ -251,6 +292,7 @@ export function App() {
 
   useEffect(() => {
     if (useStore.getState().transport === null) void start();
+    void startUpdates();
   }, []);
   useEffect(() => {
     const system = matchMedia("(prefers-color-scheme: dark)");
@@ -286,7 +328,7 @@ export function App() {
     );
   return (
     <div className="app" data-tab={tab} data-mode={mode}>
-      <TopBar onNew={fresh} onHelp={openHelp} onCalibrate={() => setCalibrating(true)} />
+      <TopBar onNew={fresh} onHelp={openHelp} onUpdate={openUpdates} onCalibrate={() => setCalibrating(true)} />
       <LeftPanel />
       <PlateView view={view} onRange={setRange} dropping={dropping} />
       {tab === "prepare" && mode !== "simple" && <PlatePanel />}
@@ -305,6 +347,7 @@ export function App() {
       </div>
       {managingPresets && <PresetsDialog onClose={() => useStore.setState({ managingPresets: false })} />}
       {calibrating && <CalibrationDialog onClose={() => setCalibrating(false)} />}
+      {updating && <UpdateDialog onClose={() => (dismissUpdate(), setUpdating(false))} onSave={() => void saveAs()} />}
       {asking && <NewProject onClose={() => setAsking(false)} />}
       {help && <Shortcuts onClose={() => setHelp(false)} />}
     </div>

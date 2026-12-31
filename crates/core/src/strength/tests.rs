@@ -737,3 +737,51 @@ fn changing_shape_with_height_bound() {
         println!("| {name} | {flat:.2} | {one:.2} | {each:.2} | {:+.0}% | {:+.0}% |", (one / flat - 1.0) * 100.0, (each / one - 1.0) * 100.0);
     }
 }
+
+/// How much any layer shape could still add: every voxel takes its own best layer
+/// direction, as if neighbours did not have to agree. No printable shape can beat it.
+#[test]
+#[ignore = "prints a study; see docs/infill-study.md"]
+fn ideal_layer_shape_bound() {
+    let on = |fix: Face, at: Face, force: V3| LoadCase { fixtures: vec![Pick::Face(fix)], loads: vec![Load { pick: Pick::Face(at), force, case: 0 }], ..Default::default() };
+    let (arm, arm_case) = lever();
+    let parts = [
+        ("column, pulled", shapes::cuboid(12.0, 12.0, 60.0), on(Face::NegZ, Face::PosZ, [0.0, 0.0, 600.0])),
+        ("column, bent", shapes::cuboid(12.0, 12.0, 60.0), on(Face::NegZ, Face::PosZ, [30.0, 0.0, 0.0])),
+        ("block, sheared", shapes::cuboid(30.0, 20.0, 30.0), on(Face::NegZ, Face::PosZ, [600.0, 0.0, 0.0])),
+        ("lever", arm, arm_case),
+        ("bracket", shapes::l_bracket(60.0, 50.0, 25.0, 8.0), on(Face::NegX, Face::PosX, [0.0, 0.0, -60.0])),
+        ("wide dome, pressed", shapes::dome(100.0, 15.0, 15.0), on(Face::NegZ, Face::PosZ, [0.0, 0.0, -300.0])),
+    ];
+    let (f, r, p) = (crate::materials::by_kind("PLA").filament(), Printer::default(), Process::default());
+    println!("| Part | Flat | Best tilt | Best cone | Optimizer | Its shape | Its slope | Ideal 20 | Ideal 45 |");
+    for (name, mesh, case) in &parts {
+        let s = Setup { mesh, process: &p, filament: &f, printer: &r, lines: &[] };
+        let m = Model::new(s, case, 30e3).unwrap();
+        let a = quiet(|c| m.solve(&Field::planar(), &Layout::new(&p, &r), None, c)).unwrap();
+        let c = &a.stresses;
+        let of = |spec: &FieldSpec| { let f = build_field(&s, spec); (c.safety(|q| f.normal(q)), f.max_slope_deg) };
+        let base = p.field().unwrap();
+        let tilt = (1..=4).flat_map(|k| (0..12).map(move |z| (k as f64 * 5.0, z as f64 * 30.0))).map(|(angle, azimuth)| of(&FieldSpec { mode: FieldMode::Tilt, angle, azimuth, ..base.clone() }).0).fold(0.0, f64::max);
+        let cone = (-4..=4).filter(|k| *k != 0).map(|k| of(&FieldSpec { mode: FieldMode::Cone, angle: k as f64 * 5.0, ..base.clone() }).0).fold(0.0, f64::max);
+        let spec = quiet(|ctl| search::best_shape(&s, c, &base, ctl)).unwrap();
+        let (got, slope) = of(&spec);
+        let st = &c.0[0];
+        let ideal = |max: f64| {
+            let mut dirs = vec![[0.0, 0.0, 1.0]];
+            for k in 1..=(max / 5.0) as usize {
+                for z in 0..24 {
+                    let (t, z) = ((k as f64 * 5.0).to_radians(), (z as f64 * 15.0).to_radians());
+                    dirs.push([t.sin() * z.cos(), t.sin() * z.sin(), t.cos()]);
+                }
+            }
+            // Walls and infill choose separately, because each is judged on its own.
+            let q = (0..2).map(|k| {
+                let u: Vec<Option<f64>> = (0..st.pos.len()).into_par_iter().map(|e| dirs.iter().filter_map(|n| st.check(e, k, *n)).map(|r| r.0).reduce(f64::min)).collect();
+                st.phase_quantile(k, |e| u[e])
+            });
+            1.0 / q.fold(0.0, f64::max)
+        };
+        println!("| {name} | {:.2} | {tilt:.2} | {cone:.2} | {got:.2} | {:?} | {slope:.0} | {:.2} | {:.2} |", a.verdict().safety(), spec.mode, ideal(20.0), ideal(45.0));
+    }
+}
