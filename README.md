@@ -1,15 +1,45 @@
-# SliceNP
+<p align="center">
+  <img src="docs/media/logo.svg" width="96" alt="">
+</p>
+<h1 align="center">SliceNP</h1>
+<p align="center">
+  A slicer for FDM printers that can bend layers, not just stack them,<br>
+  and that predicts how strong the result will be before you print it.
+</p>
+<p align="center">
+  Windows and macOS app, command line tool, and an MCP server so AI models can test parts themselves.
+</p>
+<p align="center">
+  <a href="#install">Install</a> &nbsp;&nbsp;
+  <a href="#what-it-does">Features</a> &nbsp;&nbsp;
+  <a href="#before-your-first-curved-print">First curved print</a> &nbsp;&nbsp;
+  <a href="#command-line">Command line</a> &nbsp;&nbsp;
+  <a href="#for-ai-models">AI models</a> &nbsp;&nbsp;
+  <a href="#documentation">Documentation</a>
+</p>
 
-A slicer for FDM printers that can bend layers, not just stack them, and that predicts how strong the
-result will be before you print it. Desktop app for Windows and macOS, command line tool, and an MCP
-server so AI models can test parts themselves.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/preview-dark.webp">
+  <img src="docs/media/preview-light.webp" alt="SliceNP showing the toolpaths of a suspension arm with curved layers, colored by feature">
+</picture>
 
-**Status: early.** The software is tested; the prints are not. Nobody has verified this code on real
-printers yet. Read [Before your first curved print](#before-your-first-curved-print).
+> [!IMPORTANT]
+> **Early software.** The code is tested; the prints are not. Nobody has verified it on real printers yet.
+> Read [Before your first curved print](#before-your-first-curved-print).
+
+## See it work
+
+Open a part, choose a layer shape, slice, then hold one hole and load the other.
+
+[![Tour: opening a part, slicing it with curved layers, scrubbing through the layers and analyzing its strength](docs/media/tour.gif)](docs/media/tour.mp4)
+
+<sub>Recorded in the app with the real slicing engine; waiting times are shortened. [Full quality video](docs/media/tour.mp4)</sub>
 
 ## What it does
 
-**Non-planar layers**
+### Curved layers
+
+![The same part built up layer by layer, with flat layers on the left and conformal layers on the right](docs/media/layers.webp)
 
 | Layer shape | Use |
 |---|---|
@@ -19,27 +49,57 @@ printers yet. Read [Before your first curved print](#before-your-first-curved-pr
 
 The slicer knows the shape of the toolhead. It flattens a requested shape until the head clears the part,
 then replays the finished toolpath against the printed material and refuses to export if anything touches.
-Extrusion follows the local layer thickness, so the deposited volume matches the model.
+In the picture above that limit keeps the layers under 10 degrees. Extrusion follows the local layer
+thickness, so the deposited volume matches the model.
 
-**Strength**
+### Strength
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/strength-dark.webp">
+  <img src="docs/media/strength-light.webp" alt="Strength view: the arm is held at one hole and loaded with 150 newtons at the other, with stress shown in color">
+</picture>
+
+- Click the faces that are held and loaded, set the force, and get a safety factor, the weakest spot and what to change
 - Finite element analysis with separate strength in and across layers, and infill data from our own
   [simulation study](docs/infill-study.md) of 22 patterns
 - Sweep of layer angles and directions for your loads
 - Optimizer for layer shape, walls and infill at a similar weight
 - Results are predictions from typical material data, not measurements. Test anything that matters
 
-**Everything else a slicer needs**
+### Colors and materials
 
-- Printers: about 80 built-in profiles, plus an optional pack with about 1,250 (see below)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/color-dark.webp">
+  <img src="docs/media/color-light.webp" alt="A two-color plaque with one manual filament change at 2.6 mm, shown on the layer rail">
+</picture>
+
+- **Manual color changes on any printer:** point at a height on the layer rail and add a change. The printer
+  parks, pauses, waits for the new spool, purges and continues
+- Automatic changes with AMS, MMU or tool changers, and a prime tower
+- Painted colors, supports and seams
 - About 75 materials, from PLA to PEEK, including flexibles, composites and support materials
-- 22 infill patterns, tree and normal supports, brims, rafts, ironing, fuzzy skin, vase mode, scarf seams
-- Settings per object, by height and in regions; painted colors, supports and seams
-- Multi-material with AMS, MMU or tool changers, prime tower, and **manual color changes** on any printer:
-  parks, pauses, purges and continues
+
+### Simple when you want it, complete when you need it
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/expert-dark.webp">
+  <img src="docs/media/expert-light.webp" alt="Expert mode with every wall, shell and infill setting">
+</picture>
+
+Three levels of detail. *Simple* is a printer, a filament, a quality and a slice button. *Advanced* adds the
+settings people usually change. *Expert* shows everything, with search.
+
+- Printers: about 80 built-in profiles, plus an [optional pack](#optional-profile-pack) with about 1,250
+- `.gcode.3mf` for Bambu Lab printers and Bambu Connect; upload to Klipper (Moonraker), OctoPrint and PrusaLink
+- Settings per object, by height and in regions
+- Tree and normal supports, brims, rafts, ironing, fuzzy skin, vase mode, scarf seams
 - Calibration prints for temperature, flow, pressure advance, flow limit and retraction
-- Upload to Klipper (Moonraker), OctoPrint and PrusaLink; `.gcode.3mf` for Bambu Lab printers and Bambu Connect
-- Three levels of detail: Simple, Advanced, Expert
+
+### 22 infill patterns
+
+![Cutaway of all 22 infill patterns at 15% density](docs/media/infills.webp)
+
+<sub>Real toolpaths at 15% density, cut open partway up. Lightning is cut higher, because it only grows under top surfaces.</sub>
 
 ## Before your first curved print
 
@@ -86,7 +146,7 @@ slicenp help
 {"mcpServers": {"slicenp": {"command": "/path/to/slicenp", "args": ["mcp"]}}}
 ```
 
-A model can load a part, find its faces, apply loads, compare layer angles, optimize, slice, look at a
+A model can load a part, find its faces and holes, apply loads, compare layer angles, optimize, slice, look at a
 picture of the toolpaths and export.
 
 ## Optional profile pack
