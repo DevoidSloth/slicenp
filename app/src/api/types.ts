@@ -180,7 +180,7 @@ export interface Preview {
 }
 
 export type Face = "+x" | "-x" | "+y" | "-y" | "+z" | "-z";
-export type Pick3 = { face: Face } | { box: { min: Vec3; max: Vec3 } } | { sphere: { center: Vec3; radius: number } };
+export type Pick3 = { face: Face } | { box: { min: Vec3; max: Vec3 } } | { sphere: { center: Vec3; radius: number } } | { surface: { triangle: number; curved: boolean } };
 export interface LoadCase {
   fixtures: Pick3[];
   loads: { pick: Pick3; force: Vec3 }[];

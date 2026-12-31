@@ -64,7 +64,7 @@ Lengths mm, angles degrees, forces N, stresses MPa. Slots are 1-based. Binary ar
 | `model.duplicate` / `model.remove` | `{id}` | `[Object]` |
 | `model.arrange` | | `[Object]` |
 | `model.orient` | `{id, triangle?}` lay that face down, or automatic | `Object` |
-| `model.faces` | `{id}` | flat faces, largest first: `[{area_mm2, normal, pick: Pick}]` |
+| `model.faces` | `{id}` | faces, largest first: `[{kind: "flat"\|"curved", area_mm2, min, max, normal?, pick: Pick}]`. Closed walls such as holes have no normal |
 | `slice.run` | | `Summary` |
 | `slice.summary` | | last `Summary` or null |
 | `slice.preview` | | see below |
@@ -96,8 +96,10 @@ Lengths mm, angles degrees, forces N, stresses MPa. Slots are 1-based. Binary ar
 Coordinates are relative to the object's `translate`, z from the bed. Painting supports or seams means one modifier with `facets`.
 
 `LoadCase = {fixtures: [Pick], loads: [{pick: Pick, force: [fx, fy, fz]}], voxel?: mm, object?: id}`
-`Pick = {face: "+x"|"-x"|"+y"|"-y"|"+z"|"-z"} | {box: {min: [..], max: [..]}} | {sphere: {center: [..], radius}}`
-selects surface voxels, in plate coordinates.
+`Pick = {face: "+x"|"-x"|"+y"|"-y"|"+z"|"-z"} | {box: {min: [..], max: [..]}} | {sphere: {center: [..], radius}} | {surface: {triangle: n, curved?: bool}}`
+selects surface voxels, in plate coordinates. `surface` is the mesh face that holds triangle `n` of `model.mesh`: the flat
+area around it, or with `curved` everything up to the next sharp edge. Use it for holes: a box also takes in the top and
+bottom around them. `model.faces` lists faces with ready-made picks.
 
 `StrengthReport = {safety_factor, failure_mode: "tension across layers"|"interlayer shear"|"in-plane",
  failure_region: "shell"|"infill", critical_point: [x,y,z],

@@ -462,3 +462,55 @@ fn honeycomb_on_tilted_layers_is_flagged() {
         assert_eq!(a.warnings.iter().any(|w| w.starts_with("Honeycomb")), want, "{pattern} {angle}");
     }
 }
+
+#[test]
+fn a_hole_is_held_by_its_wall_and_not_by_the_square_around_it() {
+    let arc = |r: f64| -> Vec<[f64; 2]> { (0..=60).map(|i| (i as f64 * 6.0).to_radians()).map(|t| [30.0 + r * t.cos(), 30.0 + r * t.sin()]).collect() };
+    let (mut hole, mut rim) = (arc(9.0), arc(21.0));
+    (hole[60], rim[60]) = (hole[0], rim[0]);
+    let m = strip(&hole, &rim, 8.0);
+    let f = surface::Faces::new(&m);
+    let radius = |p: V3| ((p[0] - 30.0).powi(2) + (p[1] - 30.0).powi(2)).sqrt();
+    let wall = (0..m.t.len()).find(|&t| f.normals[t][2].abs() < 0.1 && m.tri(&m.t[t]).iter().all(|p| radius(*p) < 9.1)).unwrap();
+    let set = f.grow(wall, true);
+    close(set.iter().map(|&t| f.areas[t]).sum(), std::f64::consts::TAU * 9.0 * 8.0, 0.01);
+    for h in [0.7, 1.0, 1.6] {
+        let on = Pick::Surface { triangle: wall as u32, curved: true };
+        let mut c = LoadCase { fixtures: vec![on.clone()], voxel: Some(h), ..pull(Face::NegX, Face::PosX, [0.0, 0.0, -50.0]) };
+        let v = voxel::Voxels::new(&m, &c, 9e4).unwrap();
+        let at: Vec<V3> = v.node_coord.iter().map(|n| std::array::from_fn(|k| v.cols.o[k] + v.cols.h[k] * n[k] as f64)).collect();
+        let held: Vec<V3> = at.iter().zip(&v.fixed).filter(|x| *x.1).map(|x| *x.0).collect();
+        let far = held.iter().map(|p| radius(*p)).fold(0.0, f64::max);
+        assert!(far < 9.0 + 1.5 * h, "voxel {h}: held out to {far}");
+        // All the way round and over the full height.
+        for q in 0..8 {
+            let a = (q as f64 * 45.0 + 10.0).to_radians();
+            assert!(held.iter().any(|p| (p[0] - 30.0) * a.cos() + (p[1] - 30.0) * a.sin() > 8.0), "voxel {h}: open at {q}");
+        }
+        let z = held.iter().fold((f64::INFINITY, 0.0f64), |a, p| (a.0.min(p[2]), a.1.max(p[2])));
+        assert!(z.0 < h && z.1 > 8.0 - h, "{z:?}");
+        // The same wall carries the full load.
+        c.fixtures = vec![Pick::Face(Face::NegX)];
+        c.loads[0].pick = on;
+        let v = voxel::Voxels::new(&m, &c, 9e4).unwrap();
+        close(v.force.chunks(3).map(|f| f[2]).sum(), -50.0, 1e-9);
+    }
+    let bad = LoadCase { fixtures: vec![Pick::Surface { triangle: 99999, curved: false }], ..pull(Face::NegX, Face::PosX, [1.0; 3]) };
+    assert!(voxel::Voxels::new(&m, &bad, 9e4).err().unwrap().to_string().contains("no triangle"));
+}
+
+#[test]
+fn a_sloped_face_does_not_take_in_its_neighbours() {
+    // A wedge: the slope's box is the whole part.
+    let mut m = shapes::cuboid(30.0, 20.0, 10.0);
+    m.map(|p| if p[2] > 5.0 { [p[0], p[1], 4.0 + p[0] * 0.4] } else { p });
+    let f = surface::Faces::new(&m);
+    let slope = (0..m.t.len()).find(|&t| f.normals[t][2] > 0.5).unwrap();
+    let c = LoadCase { fixtures: vec![Pick::Surface { triangle: slope as u32, curved: false }], voxel: Some(1.0), ..pull(Face::NegX, Face::NegZ, [0.0, 0.0, -50.0]) };
+    let v = voxel::Voxels::new(&m, &c, 9e4).unwrap();
+    let low = v.node_coord.iter().zip(&v.fixed).filter(|x| *x.1).map(|(n, _)| {
+        let p: V3 = std::array::from_fn(|k| v.cols.o[k] + v.cols.h[k] * n[k] as f64);
+        p[2] - (4.0 + p[0] * 0.4)
+    });
+    assert!(low.fold(f64::INFINITY, f64::min) > -2.0);
+}

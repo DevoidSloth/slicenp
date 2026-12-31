@@ -12,11 +12,12 @@ Units: mm, N, MPa, degrees. Coordinates are plate coordinates from inspect_model
 Strength results are model predictions, not measurements. Collisions reported by slice must be fixed before printing.";
 
 fn pick() -> Value {
-    json!({"type": "object", "description": "Surface selection. Exactly one of: face (a whole side), box, sphere. inspect_model returns ready-made picks.",
+    json!({"type": "object", "description": "Surface selection. Exactly one of: face (a whole side), surface (one face of the mesh, taken from inspect_model; best for holes), box, sphere.",
         "properties": {
             "face": {"type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z"]},
             "box": {"type": "object", "properties": {"min": vec3(), "max": vec3()}, "required": ["min", "max"]},
-            "sphere": {"type": "object", "properties": {"center": vec3(), "radius": {"type": "number"}}, "required": ["center", "radius"]}}})
+            "sphere": {"type": "object", "properties": {"center": vec3(), "radius": {"type": "number"}}, "required": ["center", "radius"]},
+            "surface": {"type": "object", "properties": {"triangle": {"type": "integer"}, "curved": {"type": "boolean", "description": "Continue across smooth curves, e.g. the whole wall of a hole"}}, "required": ["triangle"]}}})
 }
 fn vec3() -> Value {
     json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3})
@@ -36,7 +37,7 @@ fn tools() -> Value {
     let t = |n: &str, d: &str, s: Value| json!({"name": n, "description": d, "inputSchema": s});
     json!([
         t("load_model", "Load an STL, OBJ or 3MF file from disk onto the build plate.", json!({"type": "object", "properties": {"path": {"type": "string"}, "replace": {"type": "boolean", "description": "Remove loaded objects first"}}, "required": ["path"]})),
-        t("inspect_model", "Objects on the plate with size, volume, mesh health and flat faces (area, normal, and a pick for fixtures or loads).", json!({"type": "object", "properties": {}})),
+        t("inspect_model", "Objects on the plate with size, volume, mesh health and its faces, flat and curved, such as holes (area, extent, normal, and a pick for fixtures or loads).", json!({"type": "object", "properties": {}})),
         t("cut_model", "Split an object at a height, or along any plane, into closed halves. Useful when a part is too big or prints stronger in two pieces.", json!({"type": "object", "properties": {"id": {"type": "integer"}, "z": {"type": "number", "description": "Cut height above the bed, mm"}, "point": vec3(), "normal": vec3(), "keep": {"type": "string", "enum": ["both", "lower", "upper"]}}, "required": ["id"]})),
         t("transform_model", "Rotate, scale or move an object, assign its filament slot, or orient it for printing.", json!({"type": "object", "properties": {"id": {"type": "integer"}, "rotate": vec3(), "scale": vec3(), "translate": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "slot": {"type": "integer"}, "auto_orient": {"type": "boolean"}}, "required": ["id"]})),
         t("list_printers", "Search printer presets.", q.clone()),

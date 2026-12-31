@@ -451,7 +451,6 @@ function followTarget(from: Transform, to: Transform) {
   const shift = (v: Vec3): Vec3 => [v[0] + dx, v[1] + dy, v[2]];
   const move = <T extends Fixture>(f: T): T => ({
     ...f,
-    pick: "box" in f.pick ? { box: { min: shift(f.pick.box.min), max: shift(f.pick.box.max) } } : f.pick,
     surface: f.surface.map((v, i) => v + [dx, dy, 0][i % 3]),
   });
   set({ fixtures: fixtures.map(move), loads: loads.map((l) => ({ ...move(l), anchor: shift(l.anchor) })) });

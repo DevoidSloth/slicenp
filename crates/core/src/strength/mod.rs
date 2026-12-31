@@ -21,6 +21,7 @@ mod fea;
 pub mod homog;
 mod material;
 mod search;
+pub mod surface;
 mod voxel;
 #[cfg(test)]
 mod tests;
@@ -79,6 +80,13 @@ pub enum Pick {
     Face(Face),
     Box { min: V3, max: V3 },
     Sphere { center: V3, radius: f64 },
+    /// The face of the mesh that holds this triangle: the flat area around it, or with
+    /// `curved` everything up to the next sharp edge, such as the whole wall of a hole.
+    Surface {
+        triangle: u32,
+        #[serde(default)]
+        curved: bool,
+    },
 }
 
 /// A total force in newtons, spread evenly over the picked surface.

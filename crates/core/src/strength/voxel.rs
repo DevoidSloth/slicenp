@@ -1,5 +1,6 @@
 //! Voxel model of a part: fill and shell fractions per cell, loads and fixtures.
 
+use super::surface::{Faces, Patch};
 use super::{LoadCase, Pick};
 use crate::mesh::{Mesh, V3};
 use crate::{Error, Result};
@@ -258,25 +259,33 @@ impl Voxels {
         };
         let mut warnings = vec![];
 
-        // Faces touched by each pick, as (cell, direction index).
+        // Exposed voxel faces, as (cell, direction index).
+        let faces = |id: &[u32], keep: &dyn Fn(usize, usize) -> bool| -> Vec<(usize, usize)> {
+            (0..id.len())
+                .filter(|&c| id[c] != NONE)
+                .flat_map(|c| (0..6).map(move |d| (c, d)))
+                .filter(|&(c, d)| next(c, DIRS[d]).is_none_or(|m| id[m] == NONE) && keep(c, d))
+                .collect()
+        };
+        let center = |c: usize, d: usize| -> V3 {
+            let x = xyz(c);
+            let (k, s) = DIRS[d];
+            std::array::from_fn(|a| cols.o[a] + cols.h[a] * (x[a] as f64 + 0.5 + if a == k { 0.5 * s as f64 } else { 0.0 }))
+        };
+        for p in case.fixtures.iter().chain(case.loads.iter().map(|l| &l.pick)) {
+            if let Pick::Surface { triangle, .. } = p {
+                if *triangle as usize >= mesh.t.len() {
+                    return Err(Error::Config(format!("The part has no triangle {triangle}. Pick the face again.")));
+                }
+            }
+        }
+        // Faces touched by each pick.
         let select = |id: &[u32], p: &Pick| -> Vec<(usize, usize)> {
-            let faces = |keep: &dyn Fn(usize, usize) -> bool| -> Vec<(usize, usize)> {
-                (0..id.len())
-                    .filter(|&c| id[c] != NONE)
-                    .flat_map(|c| (0..6).map(move |d| (c, d)))
-                    .filter(|&(c, d)| next(c, DIRS[d]).is_none_or(|m| id[m] == NONE) && keep(c, d))
-                    .collect()
-            };
-            let center = |c: usize, d: usize| -> V3 {
-                let x = xyz(c);
-                let (k, s) = DIRS[d];
-                std::array::from_fn(|a| cols.o[a] + cols.h[a] * (x[a] as f64 + 0.5 + if a == k { 0.5 * s as f64 } else { 0.0 }))
-            };
             let grow = cols.h.iter().fold(0.0f64, |a, &b| a.max(b));
             // Small or flat picks can fall between face centres, so retry one voxel wider.
             let retry = |f: &dyn Fn(V3, f64) -> bool| {
-                let r = faces(&|c, d| f(center(c, d), 1e-6));
-                if r.is_empty() { faces(&|c, d| f(center(c, d), grow)) } else { r }
+                let r = faces(id, &|c, d| f(center(c, d), 1e-6));
+                if r.is_empty() { faces(id, &|c, d| f(center(c, d), grow)) } else { r }
             };
             match p {
                 Pick::Face(f) => {
@@ -284,14 +293,30 @@ impl Voxels {
                     let solid = |c: usize| id[c] != NONE && fill[c][0] >= 0.3;
                     let ends = (0..id.len()).filter(|&c| solid(c)).map(|c| xyz(c)[k]);
                     let Some(end) = (if s > 0 { ends.max() } else { ends.min() }) else { return vec![] };
-                    faces(&|c, d| d == f.index() && xyz(c)[k] == end)
+                    faces(id, &|c, d| d == f.index() && xyz(c)[k] == end)
                 }
                 Pick::Box { min, max } => retry(&|p, g| (0..3).all(|k| p[k] >= min[k] - g && p[k] <= max[k] + g)),
+                Pick::Surface { .. } => vec![],
                 Pick::Sphere { center: o, radius } => retry(&|p, g| {
                     let d = crate::mesh::sub(p, *o);
                     crate::mesh::dot(d, d).sqrt() <= radius + g
                 }),
             }
+        };
+
+        let mesh_faces = std::cell::OnceCell::new();
+        let select = |id: &[u32], p: &Pick| -> Vec<(usize, usize)> {
+            let Pick::Surface { triangle, curved } = *p else { return select(id, p) };
+            let f = mesh_faces.get_or_init(|| Faces::new(mesh));
+            let grow = cols.h.iter().fold(0.0f64, |a, &b| a.max(b));
+            let patch = Patch::new(mesh, f, &f.grow(triangle as usize, curved), grow);
+            let on = |loose: bool| faces(id, &|c, d| {
+                let mut dir = [0.0; 3];
+                dir[DIRS[d].0] = DIRS[d].1 as f64;
+                patch.holds(center(c, d), dir, loose)
+            });
+            let r = on(false);
+            if r.is_empty() { on(true) } else { r }
         };
 
         let mut held = vec![];

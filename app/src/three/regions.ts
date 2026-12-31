@@ -64,8 +64,8 @@ export class Regions {
     return out;
   }
 
-  /** Turns a region into the backend's terms: a whole side of the part if it is one, otherwise its box. */
-  pick(tris: number[], voxel: number): { pick: Pick3; label: string; anchor: Vec3 } {
+  /** Turns a region into the backend's terms: a whole side of the part if it is one, otherwise the face around the clicked triangle. */
+  pick(tris: number[], curved: boolean): { pick: Pick3; label: string; anchor: Vec3 } {
     const { p, areas, normals } = this;
     const min: Vec3 = [Infinity, Infinity, Infinity];
     const max: Vec3 = [-Infinity, -Infinity, -Infinity];
@@ -96,12 +96,10 @@ export class Regions {
           anchor,
         };
     }
-    // Voxel centres sit up to one voxel away from the true surface.
-    const pad = voxel * 0.6;
     const size = max.map((x, i) => (x - min[i]).toFixed(0)).join(" × ");
     const flat = Math.hypot(...mean) > 0.999 * area;
     return {
-      pick: { box: { min: min.map((x) => x - pad) as Vec3, max: max.map((x) => x + pad) as Vec3 } },
+      pick: { surface: { triangle: tris[0], curved } },
       label: `${flat ? "Flat face" : "Curved face"}, ${size} mm`,
       anchor,
     };

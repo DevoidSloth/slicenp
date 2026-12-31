@@ -1054,32 +1054,50 @@ fn arrange(st: &mut State, bed: &Printer) {
     recentre(st, bed);
 }
 
-/// Flat faces of a mesh, largest first, so callers can place loads on real surfaces.
+/// Faces of a mesh, largest first, so callers can place loads on real surfaces.
+/// Curved ones, such as the wall of a hole, are listed whole.
 fn faces(m: &Mesh) -> Vec<Value> {
-    let mut by: std::collections::BTreeMap<[i64; 4], (f64, V3, V3, V3)> = Default::default();
-    let mut total = 0.0;
-    for t in &m.t {
-        let [a, b, c] = m.tri(t);
-        let n = cross(sub(b, a), sub(c, a));
-        let ar = dot(n, n).sqrt() / 2.0;
-        let n = normalize(n);
-        total += ar;
-        let e = by
-            .entry([(n[0] * 100.0).round() as i64, (n[1] * 100.0).round() as i64, (n[2] * 100.0).round() as i64, (dot(n, a) * 20.0).round() as i64])
-            .or_insert((0.0, n, [f64::INFINITY; 3], [f64::NEG_INFINITY; 3]));
-        e.0 += ar;
-        for p in [a, b, c] {
-            for k in 0..3 {
-                e.2[k] = e.2[k].min(p[k]);
-                e.3[k] = e.3[k].max(p[k]);
-            }
+    let f = strength::surface::Faces::new(m);
+    let total: f64 = f.areas.iter().sum();
+    let mut done = vec![false; m.t.len()];
+    let mut v: Vec<(f64, Value)> = vec![];
+    let r = |x: V3| x.map(|c| (c * 1000.0).round() / 1000.0);
+    for i in 0..m.t.len() {
+        if done[i] || f.areas[i] == 0.0 {
+            continue;
         }
+        let all = f.grow(i, true);
+        let flat = f.grow(i, false);
+        let area = |s: &[usize]| s.iter().map(|&t| f.areas[t]).sum::<f64>();
+        // A flat face can carry stray slivers or a fillet; it still counts as flat.
+        let curved = area(&flat) < 0.9 * area(&all);
+        for &t in &all {
+            done[t] = true;
+        }
+        let a = area(&all);
+        if a <= total * 0.002 {
+            continue;
+        }
+        let (mut lo, mut hi, mut n) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], [0.0; 3]);
+        for &t in &all {
+            for p in m.tri(&m.t[t]) {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+            (0..3).for_each(|k| n[k] += f.normals[t][k] * f.areas[t]);
+        }
+        let mut o = json!({"kind": if curved { "curved" } else { "flat" }, "area_mm2": (a * 100.0).round() / 100.0, "min": r(lo), "max": r(hi), "pick": {"surface": {"triangle": i, "curved": curved}}});
+        // A hole faces every way at once, so it has no useful direction.
+        if dot(n, n).sqrt() > 0.3 * a {
+            o["normal"] = json!(r(normalize(n)));
+        }
+        v.push((a, o));
     }
-    let mut v: Vec<_> = by.into_values().filter(|f| f.0 > total * 0.002).collect();
     v.sort_by(|a, b| b.0.total_cmp(&a.0));
     v.truncate(40);
-    let r = |x: V3| x.map(|c| (c * 1000.0).round() / 1000.0);
-    v.into_iter().map(|(a, n, lo, hi)| json!({"area_mm2": (a * 100.0).round() / 100.0, "normal": r(n), "pick": {"box": {"min": r(lo), "max": r(hi)}}})).collect()
+    v.into_iter().map(|x| x.1).collect()
 }
 
 /// Direction that should face the bed: large contact, little overhang, low height.

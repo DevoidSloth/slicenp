@@ -610,15 +610,12 @@ export class Viewport {
     } else if (s.tab === "strength" && s.picking && h) {
       const r = this.regionsOf(h.part);
       const tris = r.grow(h.triangle, s.pickCurved);
-      const volume = s.project.objects.find((x) => x.id === h.id)?.info.volume_mm3 ?? 1e4;
-      // The solver picks about 90,000 cells when no size is given.
-      const got = r.pick(tris, s.voxel ?? Math.cbrt(volume / 9e4));
+      const got = r.pick(tris, s.pickCurved);
       const move = h.part.mesh.position;
       const shift = (v: Vec3): Vec3 => [v[0] + move.x, v[1] + move.y, v[2]];
-      const pick = "box" in got.pick ? { box: { min: shift(got.pick.box.min), max: shift(got.pick.box.max) } } : got.pick;
       const surface = this.cutOut(h.part, tris);
       for (let i = 0; i < surface.length; i += 3) surface.set(shift([surface[i], surface[i + 1], surface[i + 2]]), i);
-      addPick(h.id, { pick, label: got.label, surface }, shift(got.anchor));
+      addPick(h.id, { pick: got.pick, label: got.label, surface }, shift(got.anchor));
     }
   };
 
