@@ -66,12 +66,15 @@ console.log(`Prepared ${out}`);
 if (flag === "--publish") {
   gh("release", "create", `v${version}`, "-R", repo, "--latest", "--target", headSha, "--title", `SliceNP ${version}`, "--notes-file", notesFile, ...readdirSync(assets).map((f) => join(assets, f)));
   const path = `repos/${repo}/contents/updates/latest.json`;
+  // Without these, GitHub signs the commit with the account's profile name and email.
+  const git = (k) => execFileSync("git", ["config", k], { encoding: "utf8" }).trim();
+  const who = ["author", "committer"].flatMap((r) => ["-f", `${r}[name]=${git("user.name")}`, "-f", `${r}[email]=${git("user.email")}`]);
   let sha = [];
   try {
     sha = ["-f", `sha=${gh("api", path, "--jq", ".sha").trim()}`];
   } catch {
     // The first release creates the file.
   }
-  gh("api", "-X", "PUT", path, "-f", `message=Offer SliceNP ${version} to installed copies [skip ci]\n\nCo-Authored-By: Sloth-Void <205326157+Sloth-Void@users.noreply.github.com>`, "-f", `content=${readFileSync(join(out, "latest.json")).toString("base64")}`, ...sha);
+  gh("api", "-X", "PUT", path, "-f", `message=Offer SliceNP ${version} to installed copies [skip ci]\n\nCo-Authored-By: Sloth-Void <205326157+Sloth-Void@users.noreply.github.com>`, "-f", `content=${readFileSync(join(out, "latest.json")).toString("base64")}`, ...who, ...sha);
   console.log(`Published v${version} on ${repo}`);
 }
