@@ -15,15 +15,26 @@ interface State {
   fraction: number | null;
   error: string;
   automatic: boolean;
+  /** Version the user does not want to be reminded of. */
+  skipped: string | null;
 }
 
 const KEY = "slicenp.updates";
-export const useUpdate = create<State>(() => ({ phase: "idle", version: "", update: null, fraction: null, error: "", automatic: localStorage.getItem(KEY) !== "off" }));
+const SKIP = "slicenp.updates.skip";
+export const useUpdate = create<State>(() => ({ phase: "idle", version: "", update: null, fraction: null, error: "", automatic: localStorage.getItem(KEY) !== "off", skipped: localStorage.getItem(SKIP) }));
 const { setState: set, getState: get } = useUpdate;
 
 export function setAutomatic(automatic: boolean) {
   localStorage.setItem(KEY, automatic ? "on" : "off");
   set({ automatic });
+}
+
+/** Stops the reminders for this version. A newer one is announced again. */
+export function skipUpdate() {
+  const v = get().update?.version;
+  if (!v) return;
+  localStorage.setItem(SKIP, v);
+  set({ skipped: v });
 }
 
 const working = () => ["checking", "downloading", "installing"].includes(get().phase);
@@ -39,13 +50,18 @@ export async function checkForUpdate() {
   }
 }
 
-/** Runs once at launch. Being offline then is normal, so only a manual check reports it. */
-export async function startUpdates() {
-  if (!isTauri() || get().version) return;
+/**
+ * Runs once at launch and says whether to announce an update. Being offline then is normal,
+ * so only a manual check reports it.
+ */
+export async function startUpdates(): Promise<boolean> {
+  if (!isTauri() || get().version) return false;
   set({ version: await getVersion() });
-  if (!get().automatic) return;
+  if (!get().automatic) return false;
   await checkForUpdate();
   if (get().phase === "failed") set({ phase: "idle", error: "" });
+  const { update, skipped } = get();
+  return !!update && update.version !== skipped;
 }
 
 /** "Check for Updates" in the macOS menu bar. Returns a function that stops listening. */

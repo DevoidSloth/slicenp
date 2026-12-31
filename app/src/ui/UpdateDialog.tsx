@@ -1,10 +1,10 @@
 import { useStore } from "../store";
-import { checkForUpdate, installUpdate, setAutomatic, useUpdate } from "../update";
+import { checkForUpdate, installUpdate, setAutomatic, skipUpdate, useUpdate } from "../update";
 import { Switch } from "./controls";
 import { Dialog } from "./Dialog";
 
 export function UpdateDialog({ onClose, onSave }: { onClose: () => void; onSave: () => void }) {
-  const { phase, version, update, fraction, error, automatic } = useUpdate();
+  const { phase, version, update, fraction, error, automatic, skipped } = useUpdate();
   const parts = useStore((s) => s.project.objects.length);
   const busy = useStore((s) => !!s.busy);
   const moving = phase === "downloading" || phase === "installing";
@@ -29,7 +29,7 @@ export function UpdateDialog({ onClose, onSave }: { onClose: () => void; onSave:
         <div className="form-foot">
           {offer ? (
             <>
-              <button type="button" className="button" disabled={moving || busy} onClick={parts ? onSave : onClose}>
+              <button type="button" className="button" disabled={moving || (busy && parts > 0)} onClick={parts ? onSave : onClose}>
                 {parts ? "Save project" : "Not now"}
               </button>
               <button type="button" className="button strong" disabled={moving || busy} onClick={() => void installUpdate()}>
@@ -47,6 +47,18 @@ export function UpdateDialog({ onClose, onSave }: { onClose: () => void; onSave:
             </>
           )}
         </div>
+        {offer && !moving && update.version !== skipped && (
+          <button
+            type="button"
+            className="update-skip"
+            onClick={() => {
+              skipUpdate();
+              onClose();
+            }}
+          >
+            Don't remind me about this version
+          </button>
+        )}
       </div>
     </Dialog>
   );

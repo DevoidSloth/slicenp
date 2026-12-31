@@ -83,7 +83,7 @@ function HelpMenu({ onHelp, onUpdate }: { onHelp: () => void; onUpdate: () => vo
 function TopBar({ onHelp, onCalibrate, onNew, onUpdate }: { onUpdate: () => void; onNew: () => void; onHelp: () => void; onCalibrate: () => void }) {
   const { tab, mode, theme, undo: u, redo: r, busy } = useStore();
   const [next, Icon, name] = THEMES[theme];
-  const update = useUpdate((s) => s.update);
+  const update = useUpdate((s) => (s.update?.version === s.skipped ? null : s.update));
   return (
     <header className="top">
       <div className="top-left">
@@ -292,7 +292,7 @@ export function App() {
 
   useEffect(() => {
     if (useStore.getState().transport === null) void start();
-    void startUpdates();
+    void startUpdates().then((news) => news && setUpdating(true));
   }, []);
   useEffect(() => {
     const system = matchMedia("(prefers-color-scheme: dark)");
@@ -347,7 +347,7 @@ export function App() {
       </div>
       {managingPresets && <PresetsDialog onClose={() => useStore.setState({ managingPresets: false })} />}
       {calibrating && <CalibrationDialog onClose={() => setCalibrating(false)} />}
-      {updating && <UpdateDialog onClose={() => (dismissUpdate(), setUpdating(false))} onSave={() => void saveAs()} />}
+      {updating && !managingPresets && !calibrating && !asking && !help && <UpdateDialog onClose={() => (dismissUpdate(), setUpdating(false))} onSave={() => void saveAs()} />}
       {asking && <NewProject onClose={() => setAsking(false)} />}
       {help && <Shortcuts onClose={() => setHelp(false)} />}
     </div>
