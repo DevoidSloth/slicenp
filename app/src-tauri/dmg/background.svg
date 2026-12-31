@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="660" height="420" viewBox="0 0 660 420">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#eef2f8"/></linearGradient>
+  </defs>
+  <rect width="660" height="420" fill="url(#sky)"/>
+  <!-- Curved layers over a flat base, like the logo. -->
+  <g fill="none" stroke="#1f62e8" stroke-width="7" stroke-linecap="round">
+    <path stroke-opacity=".20" d="M-20 352 C 150 352, 210 318, 330 318 S 510 352, 680 352"/>
+    <path stroke-opacity=".15" d="M-20 368 C 150 368, 210 342, 330 342 S 510 368, 680 368"/>
+    <path stroke-opacity=".11" d="M-20 384 C 150 384, 210 366, 330 366 S 510 384, 680 384"/>
+    <path stroke-opacity=".08" d="M-20 400 C 150 400, 210 390, 330 390 S 510 400, 680 400"/>
+    <path stroke-opacity=".06" d="M-20 416 H680"/>
+  </g>
+  <text x="330" y="54" text-anchor="middle" font-family="Inter" font-size="22" font-weight="650" letter-spacing="-.3" fill="#15181e">Install SliceNP</text>
+  <text x="330" y="80" text-anchor="middle" font-family="Inter" font-size="13.5" fill="#596270">Drag the app onto the Applications folder</text>
+  <path d="M292 190 H362 M346 174 L363 190 L346 206" fill="none" stroke="#1f62e8" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

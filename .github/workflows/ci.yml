@@ -67,7 +67,17 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          npx tauri build --target universal-apple-darwin
+          npx tauri build --target universal-apple-darwin --bundles app
+      - name: Package the disk image
+        if: runner.os == 'macOS'
+        working-directory: app/src-tauri
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q dmgbuild==1.6.7
+          bundle=target/universal-apple-darwin/release/bundle
+          version=$(node -p "require('./tauri.conf.json').version")
+          mkdir -p $bundle/dmg
+          "$RUNNER_TEMP/venv/bin/dmgbuild" -s dmg/settings.py -D app=$bundle/macos/SliceNP.app SliceNP $bundle/dmg/SliceNP_${version}_universal.dmg
       - name: Check the packaged app and that it stays open
         if: runner.os == 'macOS'
         run: |
