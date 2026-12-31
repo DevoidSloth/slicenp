@@ -566,3 +566,9 @@ details summary { cursor: pointer; color: var(--ink-2); }
 .cut-height { display: grid; gap: 4px; color: var(--ink-2); }
 .cut-angle { display: grid; grid-template-columns: 1fr 104px; gap: 4px 8px; align-items: center; color: var(--ink-2); }
 .presets-dialog li:not(:has(button)) { display: block; min-height: 0; }
+/* In a small window the preview is narrow, so the bar uses two rows. */
+.plate { container-type: inline-size; }
+@container (max-width: 440px) {
+  .move-bar { flex-wrap: wrap; justify-content: space-between; row-gap: 4px; width: calc(100% - 16px); }
+  .move-bar label:first-child { flex: 1 0 100%; }
+}
