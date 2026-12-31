@@ -64,7 +64,7 @@ writeFileSync(join(assets, "SHA256SUMS.txt"), names.map((f) => `${createHash("sh
 console.log(`Prepared ${out}`);
 
 if (flag === "--publish") {
-  gh("release", "create", `v${version}`, "-R", repo, "--prerelease", "--target", headSha, "--title", `SliceNP ${version}`, "--notes-file", notesFile, ...readdirSync(assets).map((f) => join(assets, f)));
+  gh("release", "create", `v${version}`, "-R", repo, "--latest", "--target", headSha, "--title", `SliceNP ${version}`, "--notes-file", notesFile, ...readdirSync(assets).map((f) => join(assets, f)));
   const path = `repos/${repo}/contents/updates/latest.json`;
   let sha = [];
   try {
