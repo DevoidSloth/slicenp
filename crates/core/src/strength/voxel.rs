@@ -2,6 +2,7 @@
 
 use super::surface::{Faces, Patch};
 use super::{LoadCase, Pick};
+use crate::geom::{p2, BBox2};
 use crate::mesh::{Mesh, V3};
 use crate::{Error, Result};
 use rayon::prelude::*;
@@ -22,6 +23,10 @@ pub struct Shell {
     pub bottom: f64,
 }
 
+impl Shell {
+    pub const NONE: Shell = Shell { wall: 0.0, top: 0.0, bottom: 0.0 };
+}
+
 /// Solid intervals along z for every column of a grid `sub` times finer than the voxels.
 pub struct Columns {
     pub n: [usize; 3],
@@ -31,6 +36,11 @@ pub struct Columns {
     start: Vec<u32>,
     runs: Vec<(f32, f32)>,
 }
+
+/// Filled fraction of a voxel; the share of that fill made of solid shell; the share
+/// that is wall loops; and the direction of the nearest outline as the mean of
+/// (cos 2a, sin 2a), whose length falls towards 0 where directions mix.
+pub type Cell = [f32; 5];
 
 impl Columns {
     /// `target` elements unless `voxel` fixes the cell size. Cells are stretched
@@ -119,13 +129,13 @@ impl Columns {
         Ok(Columns { n, h, o: lo, sub, start, runs })
     }
 
-    /// Per voxel: filled fraction, and the share of that fill made of solid shell.
-    pub fn phases(&self, sh: &Shell) -> Vec<[f32; 2]> {
+    pub fn phases(&self, sh: &Shell) -> Vec<Cell> {
+        let layered = *sh != Shell::NONE;
         let s = self.sub;
         let (nx, ny) = (self.n[0] * s, self.n[1] * s);
         let f: V3 = self.h.map(|h| h / s as f64);
         let layer = self.n[0] * self.n[1];
-        let mut out = vec![[0f32; 2]; layer * self.n[2]];
+        let mut out = vec![[0f32; 5]; layer * self.n[2]];
         let pitch = (f[0] + f[1]) * 0.5;
         out.par_chunks_mut(layer).enumerate().for_each(|(kz, out)| {
             let mut cell = vec![(0f32, 0f32); nx * ny];
@@ -149,7 +159,7 @@ impl Columns {
                     }
                     cell[c] = (fill as f32, skin as f32);
                 }
-                if any && sh.wall > 0.0 {
+                if any && layered {
                     distance2(&mut d2, nx + 2, ny + 2, f[0], f[1]);
                 }
                 for c in 0..nx * ny {
@@ -163,11 +173,24 @@ impl Columns {
                     let o = &mut out[(c / nx / s) * self.n[0] + c % nx / s];
                     o[0] += fill;
                     o[1] += fill - (fill - skin).max(0.0) * (1.0 - wall);
+                    o[2] += fill * wall;
+                    if layered {
+                        let k = (c / nx + 1) * (nx + 2) + c % nx + 1;
+                        let (gx, gy) = ((d2[k + 1].sqrt() - d2[k - 1].sqrt()) / f[0], (d2[k + nx + 2].sqrt() - d2[k - nx - 2].sqrt()) / f[1]);
+                        let g = gx * gx + gy * gy;
+                        // The outline runs at right angles to the way out, which flips the doubled angle.
+                        if g > 1e-9 && g.is_finite() {
+                            o[3] += fill * ((gy * gy - gx * gx) / g) as f32;
+                            o[4] -= fill * (2.0 * gx * gy / g) as f32;
+                        }
+                    }
                 }
             }
             for o in out {
                 if o[0] > 0.0 {
-                    o[1] = (o[1] / o[0]).clamp(0.0, 1.0);
+                    let t = o[0];
+                    o[1..].iter_mut().for_each(|x| *x /= t);
+                    (o[1], o[2]) = (o[1].clamp(0.0, 1.0), o[2].clamp(0.0, 1.0));
                     o[0] = (o[0] / (s * s * s) as f32).min(1.0);
                 }
             }
@@ -236,10 +259,22 @@ pub struct Voxels {
     pub nodes: Vec<[u32; 8]>,
     pub node_coord: Vec<[u32; 3]>,
     pub fixed: Vec<bool>,
-    pub force: Vec<f64>,
+    /// Nodal forces of every load case, and the number the user gave each.
+    pub force: Vec<Vec<f64>>,
+    pub case: Vec<u32>,
+    /// Connected areas of each voxel layer, and the one each element is in.
+    pub islands: Vec<Island>,
+    pub island: Vec<u32>,
     /// Elements touching a fixture or a near-point load, where stress is singular.
     pub near_bc: Vec<bool>,
     pub warnings: Vec<String>,
+}
+
+/// One connected area of a voxel layer.
+#[derive(Clone, Debug)]
+pub struct Island {
+    pub layer: usize,
+    pub bounds: BBox2,
 }
 
 const DIRS: [(usize, i32); 6] = [(0, 1), (0, -1), (1, 1), (1, -1), (2, 1), (2, -1)];
@@ -249,7 +284,7 @@ impl Voxels {
         case.check()?;
         let cols = Columns::new(mesh, case.voxel, target)?;
         let n = cols.n;
-        let fill = cols.phases(&Shell { wall: 0.0, top: 0.0, bottom: 0.0 });
+        let fill = cols.phases(&Shell::NONE);
         let mut id: Vec<u32> = fill.iter().map(|f| if f[0] >= MIN_FILL { 0 } else { NONE }).collect();
         let xyz = |c: usize| [c % n[0], c / n[0] % n[1], c / (n[0] * n[1])];
         let step = [1, n[0], n[0] * n[1]];
@@ -367,6 +402,9 @@ impl Voxels {
             node_coord: vec![],
             fixed: vec![],
             force: vec![],
+            case: case.numbers(),
+            islands: vec![],
+            island: vec![],
             near_bc: vec![],
             warnings: vec![],
             cols: Columns { n, h: [0.0; 3], o: [0.0; 3], sub: 1, start: vec![], runs: vec![] },
@@ -383,7 +421,7 @@ impl Voxels {
         (out.nodes, out.node_coord) = number_nodes(&out.coord, n);
         let nn = out.node_coord.len();
         out.fixed = vec![false; nn];
-        out.force = vec![0.0; nn * 3];
+        out.force = vec![vec![0.0; nn * 3]; out.case.len()];
         let mut touched = vec![false; nn];
         let corners = |c: usize, d: usize| {
             let (k, s) = DIRS[d];
@@ -403,12 +441,13 @@ impl Voxels {
             };
             let total: f64 = faces.iter().map(area).sum();
             let mut free = false;
+            let force = &mut out.force[out.case.iter().position(|c| *c == l.case).unwrap_or(0)];
             for f in faces {
                 let w = area(f) / total * 0.25;
                 for v in corners(f.0, f.1) {
                     touched[v] |= faces.len() < POINT_LOAD;
                     free |= !out.fixed[v];
-                    (0..3).for_each(|k| out.force[v * 3 + k] += l.force[k] * w);
+                    (0..3).for_each(|k| force[v * 3 + k] += l.force[k] * w);
                 }
             }
             if !free {
@@ -427,7 +466,40 @@ impl Voxels {
         }
         out.warnings = warnings;
         out.cols = cols;
+        out.find_islands(&id);
         Ok(out)
+    }
+
+    fn find_islands(&mut self, id: &[u32]) {
+        let (n, h, o) = (self.cols.n, self.cols.h, self.cols.o);
+        self.island = vec![NONE; self.cell.len()];
+        for e in 0..self.cell.len() {
+            if self.island[e] != NONE {
+                continue;
+            }
+            let k = self.islands.len() as u32;
+            let mut b = BBox2::EMPTY;
+            let mut stack = vec![e];
+            self.island[e] = k;
+            while let Some(e) = stack.pop() {
+                let c = self.cell[e] as usize;
+                let (x, y) = (c % n[0], c / n[0] % n[1]);
+                b.add(p2(o[0] + h[0] * x as f64, o[1] + h[1] * y as f64));
+                b.add(p2(o[0] + h[0] * (x + 1) as f64, o[1] + h[1] * (y + 1) as f64));
+                let near = [(x > 0).then(|| c - 1), (x + 1 < n[0]).then(|| c + 1), (y > 0).then(|| c - n[0]), (y + 1 < n[1]).then(|| c + n[0])];
+                for m in near.into_iter().flatten().map(|c| id[c]).filter(|m| *m != NONE) {
+                    if self.island[m as usize] == NONE {
+                        self.island[m as usize] = k;
+                        stack.push(m as usize);
+                    }
+                }
+            }
+            self.islands.push(Island { layer: self.coord[e][2] as usize, bounds: b });
+        }
+    }
+    /// Height of the middle of a voxel layer.
+    pub fn height(&self, layer: usize) -> f64 {
+        self.cols.o[2] + self.cols.h[2] * (layer as f64 + 0.5)
     }
 
     pub fn center(&self, e: usize) -> V3 {
@@ -455,7 +527,7 @@ pub fn number_nodes(coord: &[[u32; 3]], n: [usize; 3]) -> (Vec<[u32; 8]>, Vec<[u
 }
 
 /// Volume share of cells that belong to a run shorter than two voxels along some axis.
-fn thin_share(id: &[u32], fill: &[[f32; 2]], n: [usize; 3]) -> f64 {
+fn thin_share(id: &[u32], fill: &[Cell], n: [usize; 3]) -> f64 {
     let step = [1, n[0], n[0] * n[1]];
     let (mut thin, mut all) = (0.0, 0.0);
     for c in (0..id.len()).filter(|&c| id[c] != NONE) {

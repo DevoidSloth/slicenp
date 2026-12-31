@@ -563,7 +563,6 @@ pub struct Problem<'a> {
     pub nodes: &'a [[u32; 8]],
     pub node_coord: &'a [[u32; 3]],
     pub fixed: &'a [bool],
-    pub force: &'a [f64],
     /// Distinct element matrices, and which one each element uses with what factor.
     pub elements: &'a [Element],
     pub mat: &'a [u32],
@@ -578,10 +577,6 @@ pub struct Solved {
 
 pub const TOLERANCE: f64 = 1e-6;
 const MAX_ITERATIONS: usize = 1500;
-
-pub fn solve(p: &Problem, guess: Option<&[f64]>, ctl: &Control) -> Result<Solved> {
-    System::new(p).solve(p.force, guess, TOLERANCE, ctl)
-}
 
 /// Assembled operator and preconditioner, reusable for several load vectors.
 pub struct System {

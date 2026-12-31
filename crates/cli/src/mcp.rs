@@ -9,7 +9,7 @@ use std::io::{BufRead, Write};
 const GUIDE: &str = "Slices 3D models for FDM printers, including non-planar (curved) layers, and predicts part strength with finite elements. \
 Typical flow: load_model, inspect_model (gives faces usable as picks), configure, analyze_strength, sweep_layer_angles or optimize_strength, slice, view_toolpaths, export_gcode. \
 Units: mm, N, MPa, degrees. Coordinates are plate coordinates from inspect_model; z is up. \
-Strength results are model predictions, not measurements. Collisions reported by slice must be fixed before printing.";
+Strength results are model predictions, not measurements. Give loads that never happen together different case numbers. Collisions reported by slice must be fixed before printing.";
 
 fn pick() -> Value {
     json!({"type": "object", "description": "Surface selection. Exactly one of: face (a whole side), surface (one face of the mesh, taken from inspect_model; best for holes), box, sphere.",
@@ -26,7 +26,7 @@ fn case(extra: Value) -> Value {
     let mut p = json!({
         "object": {"type": "integer", "description": "Object id; default is the first object"},
         "fixtures": {"type": "array", "items": pick(), "minItems": 1, "description": "Surfaces held in place"},
-        "loads": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {"pick": pick(), "force": vec3()}, "required": ["pick", "force"]}, "description": "Total force in N on each surface"},
+        "loads": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {"pick": pick(), "force": vec3(), "case": {"type": "integer", "minimum": 0, "description": "Loads with the same number act at the same time (default 0). Give loads that happen at different moments different numbers; the part must survive each case on its own."}}, "required": ["pick", "force"]}, "description": "Total force in N on each surface"},
         "voxel": {"type": "number", "description": "Element size in mm; omit for automatic"}});
     p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     json!({"type": "object", "properties": p, "required": ["fixtures", "loads"]})
@@ -51,7 +51,12 @@ fn tools() -> Value {
             "changes": {"type": "array", "items": {"type": "object", "properties": {"z": {"type": "number"}, "slot": {"type": "integer"}, "pause": {"type": "boolean"}, "message": {"type": "string"}}, "required": ["z"]}}}})),
         t("analyze_strength", "Finite-element strength prediction for the part as it would be printed now. Returns safety factor (below 1 = predicted to fail), failure mode and critical point.", case(json!({}))),
         t("sweep_layer_angles", "Compare strength across layer tilt angles and directions, planar, wave and cone layers. Marks shapes the toolhead cannot reach.", case(json!({"angles": {"type": "array", "items": {"type": "number"}}, "azimuths": {"type": "array", "items": {"type": "number"}}}))),
-        t("optimize_strength", "Search layer shapes, walls and infill for the strongest printable setup at similar weight.", case(json!({"apply": {"type": "boolean", "description": "Keep the winning settings"}}))),
+        t("optimize_strength", "Search line directions, layer shapes, walls and infill for the strongest printable setup at similar weight, judged by the worst load case. Lines are turned to run along the load where that helps.", case(json!({"apply": {"type": "boolean", "description": "Keep the winning settings"}}))),
+        t("set_line_directions", "Set which way the solid lines of an object run, by height and area. optimize_strength with apply does this for you; use this to test your own ideas, then analyze_strength. An empty list returns to the print settings. Turning or scaling the object clears it.", json!({"type": "object", "properties": {"id": {"type": "integer"}, "lines": {"type": "array", "items": {"type": "object", "properties": {
+            "z": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "From and to height, mm"},
+            "area": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "[x0, y0, x1, y1] relative to the object's translate; omit for the whole layer"},
+            "angles": {"type": "array", "items": {"type": "number"}, "description": "Degrees from the x axis, one per layer, repeated upwards. Example: [30, 30, 30, 120]"},
+            "outline": {"type": "boolean", "description": "Lines follow the outline; give this instead of angles"}}, "required": ["z"]}}}, "required": ["id", "lines"]})),
         t("slice", "Generate toolpaths. Returns time, filament use, warnings and toolhead collisions.", json!({"type": "object", "properties": {}})),
         t("view_toolpaths", "Picture of the sliced toolpaths.", json!({"type": "object", "properties": {"view": {"type": "string", "enum": ["iso", "top", "front", "side", "section"]}, "layer": {"type": "integer", "description": "Show layers up to this index"}}})),
         t("export_gcode", "Write the sliced job to a .gcode file, or .gcode.3mf for Bambu Lab printers.", json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]})),
@@ -106,6 +111,8 @@ fn tool(s: &Session, name: &str, a: &Value) -> Result<Value, String> {
             }
             Ok(r)
         }
+        "set_line_directions" if !a["lines"].is_array() => Err("Give 'lines' as a list. An empty list returns to the print settings.".into()),
+        "set_line_directions" => call("model.update", json!({"id": a["id"], "lines": a["lines"]})),
         "cut_model" => call("model.cut", a.clone()),
         "list_printers" => Ok(filter(&call("catalog.printers", json!({}))?, q, 60)),
         "list_filaments" => Ok(filter(&call("catalog.filaments", json!({"printer": call("project.get", json!({}))?["printer"]}))?, q, 80)),

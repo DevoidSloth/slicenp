@@ -104,7 +104,7 @@ fn beads(c: &Case) -> (Block, f64) {
         printer: Preset { settings: printer, raw: Default::default() },
         process: Preset { settings: process, raw: Default::default() },
         filaments: vec![Preset { settings: filament, raw: Default::default() }],
-        objects: vec![Object { name: "block".into(), mesh, slot: 1, settings: Default::default(), mods: Default::default() }],
+        objects: vec![Object { name: "block".into(), mesh, slot: 1, settings: Default::default(), mods: Default::default(), lines: vec![] }],
         changes: vec![],
     };
     let stop = AtomicBool::new(false);
@@ -343,6 +343,9 @@ fn main() {
     let flag = |f: &str| args.iter().any(|a| a == f);
     let value = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).map(String::as_str);
     let threads = value("--threads").map_or(10, |v| v.parse().expect("--threads N"));
+    if flag("--directions") {
+        return directions(threads, value("--pattern"));
+    }
     if flag("--checks") {
         return checks(threads, value("--csv"), value("--pattern"));
     }
@@ -416,6 +419,27 @@ fn main() {
         let v: Vec<String> = r.e.iter().chain(&r.s).zip(q.e.iter().chain(&q.s)).zip(ex).map(|((a, b), n)| format!("{:.2}", a / b / (r.rho / q.rho).powf(n))).collect();
         println!("| {} | {} | {} | {:.1} | {} |", r.case.pattern, r.case.shape, r.case.density, r.rho * 100.0, v.join(" | "));
     }
+}
+
+/// Stiffness and strength in the layer against load direction, relative to solid, in percent.
+fn directions(threads: usize, only: Option<&str>) {
+    use rayon::prelude::*;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+    let list: Vec<&'static str> = ["gyroid", "cubic", "quartercubic", "tpmsd", "tpmsp", "3dhoneycomb", "crosshatch", "grid", "rectilinear", "triangles", "honeycomb"].into_iter().filter(|p| only.is_none_or(|o| o == *p)).collect();
+    println!("| Pattern | Quantity | 0 | 15 | 30 | 45 | 60 | 75 | 90 |\n|---|---|---|---|---|---|---|---|---|");
+    let out: Vec<String> = pool.install(|| {
+        list.par_iter()
+            .filter_map(|p| {
+                let (b, _) = beads(&case(p, 25.0, "planar"));
+                let law = Phase::solid(&material());
+                let stop = AtomicBool::new(false);
+                let r = homogenize(&b, &law, 1.5, &Control::new(&stop, &|_, _| {})).ok()?;
+                let row = |f: &dyn Fn(V3) -> f64| (0..7).map(|k| (k as f64 * 15.0).to_radians()).map(|a| format!("{:.1}", f([a.cos(), a.sin(), 0.0]) * 100.0)).collect::<Vec<_>>().join(" | ");
+                Some(format!("| {p} | E | {} |\n| {p} | S | {} |", row(&|d| r.young(d) / law.e_xy), row(&|d| r.strength(pull(d), SHARE) / law.s_xy)))
+            })
+            .collect()
+    });
+    out.iter().for_each(|l| println!("{l}"));
 }
 
 /// Sensitivity to voxel size, block size and boundary conditions.

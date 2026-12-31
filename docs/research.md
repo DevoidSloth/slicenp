@@ -166,6 +166,31 @@ Strength preset [judgement, from the table above]:
 
 Strength model Z/XY values for ordinary, un-annealed prints: PLA, PETG, ABS and ASA **0.55**; PC-FR 0.35; PA6-GF 0.36; PEI 9085 0.35; PPS-CF 0.28; PET-CF and PA6-CF 0.47. Our current PET-CF (0.49) and PA6-CF (0.44) are fine. Our PPS-CF (0.34), PA6-GF (0.50), PC-FR (0.60) and PEI 9085 (0.58) are optimistic.
 
+### 2.7 Strength along and across lines
+
+[Jiang and Smith 2016](https://utw10945.utweb.utexas.edu/sites/default/files/2016/071-Jiang.pdf) pulled solid coupons with
+lines at different angles to the load. Tensile strength in MPa, with the 90 degree value as a share of 0 degrees [calc]:
+
+| Material | 0 | +45/-45 | 45 | 90 | 90/0 strength | 90/0 stiffness |
+|---|---|---|---|---|---|---|
+| PLA | 60.0 | 52.2 | 49.6 | 45.5 | 0.76 | 0.90 |
+| ABS | 38.2 | 34.7 | 34.8 | 32.4 | 0.85 | 0.90 |
+| PETG | 46.1 | 41.3 | 41.9 | 41.4 | 0.90 | 0.92 |
+| CF-PLA | 68.4 | 54.6 | 50.7 | 43.7 | 0.64 | 0.50 |
+| CF-ABS | 50.9 | 29.2 | 30.1 | 27.3 | 0.54 | 0.42 |
+| CF-PETG | 68.3 | 50.9 | 45.2 | 42.6 | 0.62 | 0.38 |
+
+These ratios are the defaults of `mech_line_strength` and `mech_line_stiffness`. Other materials take the mean of the filled
+or unfilled group, which is a guess.
+
+**The bond between lines varies a lot.** [Another PETG study](https://www.mdpi.com/2076-3417/16/19/9401) found only about 30%
+of the strength at 90 degrees. With such a bond, turning the lines matters far more than we predict, and so does getting it wrong.
+
+[Schiele et al. 2026](https://doi.org/10.1016/j.mtcomm.2026.114621) broke PLA plates with a hole: 1312 N with 0/90 lines,
+1351 N with +45/-45, 1530 N with all lines along the load and 1681 N with lines following the stress. Our model gives 1.17
+times the 0/90 strength for lines along the load (measured 1.17) and 1.20 for lines around the hole (measured 1.28). It is
+wrong about +45/-45: 0.94 instead of 1.03. Its absolute forces are about half the measured ones.
+
 ---
 
 ## 3. Infill

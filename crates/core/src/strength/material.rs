@@ -101,7 +101,72 @@ pub struct Phase {
     /// `s_xy` and `s_xy / sqrt(3)` for solid material, where yielding has no direction.
     pub y_z: f64,
     pub y_shear: f64,
+    /// Strength and stiffness across neighbouring lines relative to along them.
+    /// 1 where direction in the layer is not modelled.
+    pub line_s: f64,
+    pub line_e: f64,
 }
+
+/// Line directions are kept in steps of 7.5 degrees; between them strength changes by under 1%.
+pub const BINS: usize = 24;
+pub fn bin(deg: f64) -> u8 {
+    (deg.rem_euclid(180.0) / 180.0 * BINS as f64).round() as u8 % BINS as u8
+}
+pub fn bin_angle(b: u8) -> f64 {
+    b as f64 * 180.0 / BINS as f64
+}
+
+/// Shares of the solid material at one place that run in each direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Plies {
+    n: u8,
+    dir: [u8; 8],
+    share: [f32; 8],
+}
+impl Plies {
+    /// Adds `w` in direction `b`. Beyond eight directions the nearest one takes it.
+    pub fn add(&mut self, b: u8, w: f64) {
+        if w <= 0.0 {
+            return;
+        }
+        let n = self.n as usize;
+        let gap = |a: u8| { let d = (a as i32 - b as i32).abs(); d.min(BINS as i32 - d) };
+        let k = match (0..n).find(|&i| self.dir[i] == b) {
+            Some(i) => i,
+            None if n < 8 => {
+                (self.dir[n], self.n) = (b, n as u8 + 1);
+                n
+            }
+            None => (0..n).min_by_key(|&i| gap(self.dir[i])).unwrap(),
+        };
+        self.share[k] += w as f32;
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (u8, f64)> + '_ {
+        (0..self.n as usize).map(|i| (self.dir[i], self.share[i] as f64))
+    }
+    pub fn even() -> Plies {
+        let mut p = Plies::default();
+        (0..4).for_each(|k| p.add(k * (BINS / 4) as u8, 0.25));
+        p
+    }
+}
+
+/// Unit vectors along and across a line that runs at `b` on a layer with normal `n`.
+/// A layer that stands upright has no plate direction, so one is chosen on it.
+pub fn axes(b: u8, n: V3) -> (V3, V3) {
+    let (s, c) = bin_angle(b).to_radians().sin_cos();
+    let along = if n[2].abs() > 0.05 {
+        [c, s, -(c * n[0] + s * n[1]) / n[2]]
+    } else {
+        let u = crate::mesh::normalize(crate::mesh::cross([0.0, 0.0, 1.0], n));
+        [u[0] * c, u[1] * c, s]
+    };
+    let along = crate::mesh::normalize(along);
+    (along, crate::mesh::cross(n, along))
+}
+/// Fitted to the 45 degree coupons of the same source: shear between lines holds
+/// this much more than the von Mises share of the tensile bond. Range 1.02 to 1.23.
+const LINE_SHEAR: f64 = 1.12;
 
 impl Phase {
     /// The interlayer shear modulus has no setting of its own; Huber's
@@ -117,6 +182,8 @@ impl Phase {
             s_shear: f.mech_s_shear,
             y_z: f.mech_s_xy,
             y_shear: f.mech_s_xy / 3f64.sqrt(),
+            line_s: f.mech_line_strength / 100.0,
+            line_e: f.mech_line_stiffness / 100.0,
         }
     }
     pub fn infill(f: &Filament, pattern: &str, density: f64) -> Phase {
@@ -132,6 +199,8 @@ impl Phase {
             s_shear: s.s_shear * law(l.s_shear, density),
             y_z: s.y_z * law(l.s_z, density),
             y_shear: s.y_shear * law(l.s_shear, density),
+            line_s: 1.0,
+            line_e: 1.0,
         }
     }
 
@@ -165,6 +234,75 @@ impl Phase {
         })
     }
 
+    /// Stiffness of material whose lines run in the directions of `plies`: the mean of
+    /// the single directions, since stacked layers stretch together.
+    pub fn laid(&self, plies: &Plies, n: V3) -> M6 {
+        if self.line_e > 0.999 {
+            return self.stiffness(n);
+        }
+        let mut out = [[0.0; 6]; 6];
+        for (b, w) in plies.iter() {
+            let c = self.ply(b, n);
+            (0..36).for_each(|i| out[i / 6][i % 6] += w * c[i / 6][i % 6]);
+        }
+        out
+    }
+    /// Orthotropic stiffness of parallel lines, in world axes.
+    fn ply(&self, b: u8, n: V3) -> M6 {
+        let e = [self.e_xy, self.e_xy * self.line_e, self.e_z];
+        let s: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { 1.0 / e[i] } else { -self.nu / (e[i] * e[j]).sqrt() }));
+        let co = |i: usize, j: usize| {
+            let (a, b, c, d) = ((i + 1) % 3, (i + 2) % 3, (j + 1) % 3, (j + 2) % 3);
+            s[a][c] * s[b][d] - s[a][d] * s[b][c]
+        };
+        let det: f64 = (0..3).map(|j| s[0][j] * co(0, j)).sum();
+        let mut local = [[0.0; 6]; 6];
+        (0..9).for_each(|k| local[k / 3][k % 3] = co(k % 3, k / 3) / det);
+        local[3][3] = (e[0] * e[1]).sqrt() / (2.0 * (1.0 + self.nu));
+        (local[4][4], local[5][5]) = (self.g_z, self.g_z);
+        let (d, t) = axes(b, n);
+        let r = [d, t, n];
+        const P: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (0, 1), (1, 2), (2, 0)];
+        // Stress transformation from line axes to the world.
+        let m: M6 = std::array::from_fn(|k| {
+            std::array::from_fn(|l| {
+                let ((i, j), (p, q)) = (P[k], P[l]);
+                if l < 3 { r[p][i] * r[p][j] } else { r[p][i] * r[q][j] + r[q][i] * r[p][j] }
+            })
+        });
+        let half: M6 = std::array::from_fn(|i| std::array::from_fn(|j| (0..6).map(|k| m[i][k] * local[k][j]).sum()));
+        std::array::from_fn(|i| std::array::from_fn(|j| (0..6).map(|k| half[i][k] * m[j][k]).sum()))
+    }
+
+    /// Share of its load limit at which the bond beside lines with direction `b` stands.
+    /// The same criterion as between layers, on the plane between two lines.
+    pub fn between(&self, s: &S6, b: u8, n: V3) -> f64 {
+        let (sn, tau) = traction(s, axes(b, n).1);
+        let hold = self.line_s * self.s_xy;
+        (sn.max(0.0) / hold).hypot(tau * 3f64.sqrt() / (hold * LINE_SHEAR))
+    }
+    /// `utilization` with line directions. Layers that run different ways share the
+    /// load, so their strengths are averaged. That matches crossed coupons, which
+    /// break between the values for lines along and across the pull.
+    pub fn laid_utilization(&self, s: &S6, n: V3, plies: &Plies) -> (f64, Mode) {
+        let (sn, tau) = traction(s, n);
+        let (a, b) = (sn.max(0.0) / self.s_z, tau / self.s_shear);
+        let bond = a.hypot(b);
+        let bulk = self.yielding(s, sn, tau);
+        if self.line_s > 0.999 || bulk <= 1e-12 {
+            return self.utilization(s, n);
+        }
+        let hold: f64 = plies.iter().map(|(b, w)| w / bulk.max(self.between(s, b, n))).sum();
+        let lines = 1.0 / hold;
+        if bond > lines {
+            (bond, if a >= b { Mode::Tension } else { Mode::Shear })
+        } else if lines > bulk * 1.02 {
+            (lines, Mode::Lines)
+        } else {
+            (lines, Mode::InPlane)
+        }
+    }
+
     /// Fraction of the failure load, with the governing mode.
     ///
     /// Two mechanisms, Hashin style, both linear in load:
@@ -186,6 +324,11 @@ impl Phase {
             (bond, Mode::Shear)
         }
     }
+    /// The yielding part of `utilization` alone.
+    pub fn bulk(&self, s: &S6, n: V3) -> f64 {
+        let (sn, tau) = traction(s, n);
+        self.yielding(s, sn, tau)
+    }
     fn yielding(&self, s: &S6, sn: f64, tau: f64) -> f64 {
         let (kz, ks) = (self.s_xy / self.y_z, self.s_xy / self.y_shear / 3f64.sqrt());
         // With p = in-layer stress sum, von Mises^2 = [in-layer part] - sn p + sn^2 + 3 tau^2.
@@ -204,6 +347,8 @@ pub enum Mode {
     Shear,
     #[serde(rename = "in-plane")]
     InPlane,
+    #[serde(rename = "between lines")]
+    Lines,
 }
 
 /// Normal stress and shear magnitude on the plane with normal `n`.

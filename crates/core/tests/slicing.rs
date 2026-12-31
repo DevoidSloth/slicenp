@@ -611,3 +611,53 @@ fn built_in_start_and_end_code_stays_on_the_plate() {
         }
     }
 }
+
+/// Share of solid line length within 2 degrees of `deg`, for lines whose middle is in `x`.
+fn share_along(o: &Output, deg: f64, x: std::ops::Range<f64>) -> f64 {
+    let (mut hit, mut all, mut pos) = (0.0, 0.0, [0.0; 3]);
+    for c in &o.cmds {
+        let Cmd::Move(m) = c else { continue };
+        let (dx, dy) = (m.to[0] - pos[0], m.to[1] - pos[1]);
+        let l = dx.hypot(dy);
+        if matches!(m.role, Role::SolidInfill | Role::TopSurface | Role::BottomSurface) && l > 2.0 && x.contains(&((m.to[0] + pos[0]) / 2.0)) {
+            let d = (dy.atan2(dx).to_degrees() - deg).rem_euclid(180.0);
+            all += l;
+            hit += if d.min(180.0 - d) < 2.0 { l } else { 0.0 };
+        }
+        pos = m.to;
+    }
+    assert!(all > 100.0);
+    hit / all
+}
+#[test]
+fn solid_lines_follow_the_line_plan() {
+    use slicenp_core::lines::LineZone;
+    // Two separate blocks in one object, each with its own plan.
+    let mut m = shapes::cuboid(20., 20., 4.);
+    let mut b = m.clone();
+    b.map(|p| [p[0] + 30.0, p[1], p[2]]);
+    m.append(&b);
+    let mut j = job(VORON, m, &[("sparse_infill_density", json!(100)), ("brim_type", json!("no_brim"))]);
+    let (lo, hi) = j.objects[0].mesh.bounds();
+    let mid = (lo[0] + hi[0]) / 2.0;
+    let zone = |a: f64, b: f64, angles: &[f64]| LineZone { z: [0.0, 9.0], area: Some([a, lo[1], b, hi[1]]), angles: angles.to_vec(), outline: false };
+    let plain = volume(&run(&j));
+    j.objects[0].lines = vec![zone(lo[0], mid - 4.0, &[30.0, 30.0, 30.0, 120.0]), zone(mid + 4.0, hi[0], &[75.0, 165.0])];
+    let o = run(&j);
+    assert!(o.summary.can_export);
+    let (l, r) = (lo[0]..mid, mid..hi[0]);
+    let got = [share_along(&o, 30.0, l.clone()), share_along(&o, 120.0, l), share_along(&o, 75.0, r.clone()), share_along(&o, 165.0, r)];
+    println!("{got:.3?}");
+    for (g, w) in got.iter().zip([0.75, 0.25, 0.5, 0.5]) {
+        assert!((g - w).abs() < 0.04, "{got:?}");
+    }
+    assert!((volume(&o) / plain - 1.0).abs() < 0.01);
+    // Following the outline keeps the material too, on flat and on curved layers.
+    j.objects[0].lines = vec![LineZone { z: [0.0, 9.0], outline: true, ..Default::default() }];
+    let v = volume(&run(&j)) / plain;
+    assert!((v - 1.0).abs() < 0.03, "{v}");
+    j.process.settings.set("np_mode", &json!("wave"));
+    j.objects[0].lines = vec![zone(lo[0], hi[0], &[30.0])];
+    let o = run(&j);
+    assert!(o.summary.can_export && (volume(&o) / plain - 1.0).abs() < 0.04);
+}

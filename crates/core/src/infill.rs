@@ -241,6 +241,7 @@ pub fn fill(pattern: &str, region: &[Path], c: &Ctx, near: &Near) -> Vec<Path> {
     let resample = |p: Vec<Path>| -> Vec<Path> { p.iter().map(|l| simplify(l, 0.02, false)).collect() };
     match pattern {
         "alignedrectilinear" => straight(&b, &idx, a, gap, 0.0, join),
+        "alignedline" => straight(&b, &idx, a, gap, 0.0, 0.0),
         "monotonicline" => straight(&b, &idx, alt, gap, 0.0, 0.0),
         "rectilinear" | "zigzag" | "monotonic" => straight(&b, &idx, alt, gap, 0.0, join.max(if pattern == "zigzag" { gap * 2.0 } else { 0.0 })),
         // Two crossing directions per layer, slightly skewed so crossings do not stack.

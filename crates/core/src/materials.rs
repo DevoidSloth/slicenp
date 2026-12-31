@@ -108,6 +108,24 @@ mats! {
 }
 
 impl Material {
+    /// Strength and stiffness across neighbouring lines of a layer, in percent of the
+    /// values along them. Measured on flat coupons without walls by Jiang and Smith
+    /// (2016) for PLA, ABS, PETG and their carbon-filled versions; the rest take the
+    /// mean of the filled or unfilled group. See `docs/research.md`, section 2.7.
+    fn between_lines(&self) -> [f64; 2] {
+        let filled = ["-CF", "-GF"].iter().any(|s| self.name.contains(s) || self.kind.contains(s));
+        let is = |k: &str| self.kind.starts_with(k);
+        match (filled, is("PLA"), is("ABS"), is("PETG")) {
+            (false, true, ..) => [76.0, 90.0],
+            (false, _, true, _) => [85.0, 90.0],
+            (false, _, _, true) => [90.0, 92.0],
+            (true, true, ..) => [64.0, 50.0],
+            (true, _, true, _) => [54.0, 42.0],
+            (true, _, _, true) => [62.0, 38.0],
+            (false, ..) => [83.0, 91.0],
+            (true, ..) => [60.0, 43.0],
+        }
+    }
     pub fn filament(&self) -> Filament {
         let [t, bed, chamber] = self.temp;
         let flexible = self.mech[0] < 250.0;
@@ -134,6 +152,8 @@ impl Material {
             mech_s_xy: self.mech[2],
             mech_s_z: self.mech[3],
             mech_s_shear: self.mech[4],
+            mech_line_strength: self.between_lines()[0],
+            mech_line_stiffness: self.between_lines()[1],
             mech_poisson: if flexible { 0.45 } else { 0.35 },
             ..Filament::default()
         }

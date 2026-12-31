@@ -158,6 +158,105 @@ judgement before use:
   middle of a block.
 - Densities outside 10 to 40% are extrapolated.
 
+## Direction of the load
+
+Stiffness and strength at 25% density, as a percentage of solid plastic, against the angle of the load within the layer:
+
+| Pattern | Quantity | 0 | 15 | 30 | 45 | 60 | 75 | 90 |
+|---|---|---|---|---|---|---|---|---|
+| gyroid | E | 8.4 | 8.6 | 9.2 | 9.5 | 9.1 | 8.6 | 8.3 |
+| gyroid | S | 6.2 | 6.0 | 6.2 | 6.9 | 6.0 | 5.8 | 6.2 |
+| cubic | E | 10.9 | 10.9 | 10.9 | 10.9 | 10.9 | 10.9 | 10.9 |
+| cubic | S | 9.5 | 10.6 | 9.7 | 9.2 | 9.7 | 10.5 | 9.5 |
+| quartercubic | E | 9.8 | 10.5 | 12.3 | 13.5 | 12.3 | 10.5 | 9.8 |
+| quartercubic | S | 10.8 | 10.8 | 11.3 | 11.9 | 11.3 | 10.8 | 10.8 |
+| tpmsd | E | 9.0 | 9.6 | 11.0 | 11.7 | 11.0 | 9.6 | 9.0 |
+| tpmsd | S | 5.8 | 6.6 | 9.2 | 9.5 | 9.1 | 6.6 | 5.7 |
+| tpmsp | E | 7.4 | 7.8 | 8.6 | 9.0 | 8.6 | 7.8 | 7.4 |
+| tpmsp | S | 7.2 | 6.8 | 6.1 | 5.8 | 6.1 | 6.8 | 7.2 |
+| 3dhoneycomb | E | 12.2 | 11.1 | 9.3 | 8.5 | 9.0 | 10.5 | 11.7 |
+| 3dhoneycomb | S | 8.4 | 8.4 | 7.0 | 6.5 | 7.3 | 8.4 | 8.2 |
+| crosshatch | E | 5.2 | 6.1 | 9.4 | 12.7 | 9.4 | 6.1 | 5.2 |
+| crosshatch | S | 3.5 | 4.0 | 6.4 | 10.5 | 6.4 | 4.0 | 3.5 |
+| grid | E | 3.1 | 3.9 | 7.6 | 14.7 | 7.6 | 3.9 | 3.1 |
+| grid | S | 6.8 | 7.1 | 8.9 | 13.6 | 8.9 | 7.1 | 6.8 |
+| rectilinear | E | 5.9 | 7.1 | 11.3 | 16.1 | 11.3 | 7.1 | 5.9 |
+| rectilinear | S | 6.0 | 6.7 | 8.4 | 12.6 | 8.4 | 6.7 | 6.0 |
+| triangles | E | 10.0 | 10.1 | 10.3 | 10.3 | 10.3 | 10.1 | 10.0 |
+| triangles | S | 8.4 | 10.5 | 9.7 | 9.3 | 9.7 | 10.5 | 8.4 |
+| honeycomb | E | 8.4 | 8.6 | 6.6 | 5.8 | 6.6 | 8.6 | 8.4 |
+| honeycomb | S | 7.5 | 5.4 | 5.0 | 5.5 | 5.0 | 5.4 | 7.5 |
+
+Cubic, gyroid, triangles and quarter cubic barely care. Grid, rectilinear and crosshatch are two to three times as strong
+along their lines, so the optimizer turns those with the load. It does not count that as a gain.
+
+## Do solid lines need to curve?
+
+The optimizer gives each area straight lines at the best angle, crossed every few layers. The ideal would be lines that
+follow the stress at every point. The table compares safety factors for 45/135 lines, the plan, and that ideal, which no
+real toolpath reaches.
+
+| Part | Material | Walls | Infill | Crossed | Planned | Ideal | Plan gains | Left for curves |
+|---|---|---|---|---|---|---|---|---|
+| plate with hole, 1 case | PLA | 0 | 100 | 0.51 | 0.53 | 0.57 | +6% | +7% |
+| plate with hole, 1 case | PLA | 2 | 100 | 0.56 | 0.57 | 0.57 | +0% | +0% |
+| plate with hole, 1 case | PLA | 3 | 20 | 0.38 | 0.39 | 0.39 | +2% | +0% |
+| plate with hole, 1 case | PETG-CF | 0 | 100 | 0.43 | 0.52 | 0.58 | +22% | +11% |
+| plate with hole, 1 case | PETG-CF | 2 | 100 | 0.52 | 0.54 | 0.54 | +4% | +0% |
+| plate with hole, 1 case | PETG-CF | 3 | 20 | 0.30 | 0.35 | 0.35 | +15% | +0% |
+| plate with hole, 2 cases | PLA | 0 | 100 | 0.30 | 0.33 | 0.33 | +12% | +1% |
+| plate with hole, 2 cases | PLA | 2 | 100 | 0.31 | 0.32 | 0.34 | +2% | +6% |
+| plate with hole, 2 cases | PLA | 3 | 20 | 0.23 | 0.23 | 0.24 | +0% | +2% |
+| plate with hole, 2 cases | PETG-CF | 0 | 100 | 0.25 | 0.34 | 0.34 | +32% | +0% |
+| plate with hole, 2 cases | PETG-CF | 2 | 100 | 0.27 | 0.28 | 0.32 | +6% | +11% |
+| plate with hole, 2 cases | PETG-CF | 3 | 20 | 0.20 | 0.20 | 0.20 | +0% | +0% |
+| lever | PLA | 0 | 100 | 1.90 | 1.96 | 1.96 | +3% | +0% |
+| lever | PLA | 2 | 100 | 1.93 | 1.93 | 1.93 | +0% | +0% |
+| lever | PLA | 3 | 20 | 1.13 | 1.13 | 1.14 | +1% | +1% |
+| lever | PETG-CF | 0 | 100 | 1.91 | 1.95 | 2.04 | +2% | +5% |
+| lever | PETG-CF | 2 | 100 | 1.87 | 1.87 | 1.87 | +0% | +0% |
+| lever | PETG-CF | 3 | 20 | 1.01 | 1.02 | 1.02 | +1% | +0% |
+| hook | PLA | 0 | 100 | 4.95 | 5.78 | 5.86 | +17% | +1% |
+| hook | PLA | 2 | 100 | 5.77 | 5.86 | 5.86 | +2% | +0% |
+| hook | PLA | 3 | 20 | 3.66 | 3.66 | 3.66 | +0% | +0% |
+| hook | PETG-CF | 0 | 100 | 4.36 | 6.07 | 6.07 | +39% | +0% |
+| hook | PETG-CF | 2 | 100 | 5.02 | 5.54 | 5.54 | +10% | +0% |
+| hook | PETG-CF | 3 | 20 | 3.48 | 3.48 | 3.48 | +0% | +0% |
+| bracket | PLA | 0 | 100 | 3.58 | 4.69 | 4.69 | +31% | +0% |
+| bracket | PLA | 2 | 100 | 3.57 | 4.33 | 4.65 | +21% | +8% |
+| bracket | PLA | 3 | 20 | 1.80 | 1.80 | 1.80 | +0% | +0% |
+| bracket | PETG-CF | 0 | 100 | 3.03 | 4.73 | 4.80 | +56% | +2% |
+| bracket | PETG-CF | 2 | 100 | 3.06 | 4.31 | 4.31 | +41% | +0% |
+| bracket | PETG-CF | 3 | 20 | 1.62 | 1.60 | 1.60 | -1% | +0% |
+| flat bar | PLA | 0 | 100 | 1.86 | 2.28 | 2.30 | +23% | +1% |
+| flat bar | PLA | 2 | 100 | 1.82 | 1.82 | 2.25 | +0% | +24% |
+| flat bar | PLA | 3 | 20 | 0.47 | 0.48 | 0.48 | +2% | +0% |
+| flat bar | PETG-CF | 0 | 100 | 1.56 | 2.31 | 2.33 | +48% | +1% |
+| flat bar | PETG-CF | 2 | 100 | 1.43 | 1.46 | 1.87 | +3% | +27% |
+| flat bar | PETG-CF | 3 | 20 | 0.38 | 0.44 | 0.44 | +18% | +0% |
+
+In 34 of 36 cases the ideal adds 11% or less, usually 0 to 2%. The two exceptions are the flat bar with two walls, where
+walls that cross its end are the weak spot. **SliceNP therefore does not generate stress-following curves.** The plan helps
+solid parts most, and hardly helps where walls already carry the load.
+
+## Should layers change their shape with height?
+
+A bound: PLA, default settings, tilts from 0 to 20 degrees in eight directions. The last column lets every fifth of the
+height take its own tilt, as if layers could switch without a transition.
+
+| Part | Flat | One tilt | A tilt per fifth | One tilt gains | Changing adds |
+|---|---|---|---|---|---|
+| column, bent | 2.78 | 2.95 | 2.95 | +6% | +0% |
+| column, pulled | 0.85 | 0.89 | 0.89 | +4% | +0% |
+| post on a foot, bent | 2.70 | 2.85 | 2.85 | +6% | +0% |
+| lever | 1.02 | 1.06 | 1.06 | +4% | +0% |
+| bracket | 1.54 | 1.61 | 1.65 | +5% | +2% |
+| dome plate | 2.12 | 2.20 | 2.20 | +4% | +0% |
+
+The weakest spot sets the strength, and one shape suits that spot. Changing shape elsewhere adds nothing. Real layers would
+also need a transition of uneven thickness, and the first layer is always flat. We did not build it. For looks it is
+useful, and that exists: `top_surface` prints a flat body that ends in curved layers.
+
 ## How far to trust the numbers
 
 **Mesh.** Halving the voxels, at 25% density on a 14 mm block:
@@ -233,6 +332,9 @@ and at a 10 degree tilt, at equal weight.
 ```
 cargo run --release -p slicenp-core --example infill_study -- --csv out.csv
 ```
+
+`--directions` prints the table of load directions. The two tables after it come from
+`cargo test -p slicenp-core --lib -- --ignored --nocapture _bound`.
 
 `--quick` takes under a minute, `--checks` runs the mesh and boundary cases, `--all` runs
 the full curved matrix (hours). `--reuse docs/infill-study.csv` rebuilds the tables from the

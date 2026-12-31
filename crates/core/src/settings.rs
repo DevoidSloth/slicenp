@@ -365,6 +365,8 @@ settings!(Filament {
     mech_s_xy: f64 = 48.0, Expert, "Strength in layer", "MPa", R(0.1, 2000.0), "";
     mech_s_z: f64 = 26.0, Expert, "Strength across layers", "MPa", R(0.1, 2000.0), "";
     mech_s_shear: f64 = 24.0, Expert, "Interlayer shear strength", "MPa", R(0.1, 2000.0), "";
+    mech_line_strength: f64 = 83.0, Expert, "Strength between lines", "%", R(5.0, 100.0), "Strength across neighboring lines in a layer, compared with along them. Fiber-filled plastics are near 60%.";
+    mech_line_stiffness: f64 = 91.0, Expert, "Stiffness between lines", "%", R(5.0, 100.0), "Stiffness across the lines in a layer, compared with along them. Fiber-filled plastics are near 43%.";
     mech_poisson: f64 = 0.35, Expert, "Poisson ratio", "", R(0.0, 0.49), "";
     ["Filament" / "G-code"]
     filament_start_gcode: String = "", Expert, "Filament start G-code", "", Any, "";

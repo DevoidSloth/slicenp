@@ -7,6 +7,7 @@
 //! is judged is always the shape the toolhead can reach.
 
 use super::*;
+use material::BINS;
 use serde_json::{json, Map, Value};
 use std::f64::consts::TAU;
 
@@ -103,7 +104,7 @@ pub fn sweep(setup: Setup, p: &SweepParams, ctl: &Control) -> Result<SweepReport
         .par_iter()
         .map(|(a, s)| {
             let f = build_field(&setup, s);
-            let v = screen.judge(|p| f.normal(p));
+            let v = screen.judge(|p| f.normal(p)).1;
             let row = SweepRow {
                 angle: *a,
                 azimuth: if s.mode == FieldMode::Tilt { s.azimuth } else { 0.0 },
@@ -118,7 +119,7 @@ pub fn sweep(setup: Setup, p: &SweepParams, ctl: &Control) -> Result<SweepReport
         })
         .collect();
     rows[0].0.verified = true;
-    rows[0].0.safety_factor = flat.verdict.safety();
+    rows[0].0.safety_factor = flat.verdict().safety();
 
     let mut order: Vec<usize> = (1..rows.len()).collect();
     order.sort_by(|&a, &b| rows[b].0.safety_factor.total_cmp(&rows[a].0.safety_factor));
@@ -132,7 +133,8 @@ pub fn sweep(setup: Setup, p: &SweepParams, ctl: &Control) -> Result<SweepReport
     }
     for (k, &i) in tops.iter().enumerate() {
         let c = ctl.part("Verifying best angles", 0.5 + k as f64 / 6.0, 0.5 + (k + 1) as f64 / 6.0);
-        let v = model.solve(&rows[i].1, &layout, Some(&flat.u), &c)?.verdict;
+        let v = model.solve(&rows[i].1, &layout, Some(&flat.u), &c)?;
+        let v = v.verdict();
         let done = rows[i].0.clone();
         for (r, _) in rows.iter_mut().filter(|r| same(&r.0, &done)) {
             (r.safety_factor, r.failure_mode, r.verified) = (v.safety(), v.mode, true);
@@ -171,6 +173,8 @@ pub struct Candidate {
     pub field: FieldSpec,
     /// Changed non-field process settings.
     pub settings: Map<String, Value>,
+    /// Directions of the solid lines; empty for those of the print settings.
+    pub lines: Vec<LineZone>,
     pub safety_factor: f64,
     pub failure_mode: Mode,
     pub mass_g: f64,
@@ -182,9 +186,13 @@ pub struct Candidate {
 pub struct Best {
     pub field: FieldSpec,
     pub settings: Map<String, Value>,
+    /// Line plan to set on the object. Absent when the current one stays.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lines: Option<Vec<LineZone>>,
     pub safety_factor: f64,
 }
 impl Best {
+    /// Print settings only; `lines` belongs to the object.
     pub fn apply(&self, p: &mut Process) {
         p.set_field(&self.field);
         p.apply(&self.settings);
@@ -276,12 +284,12 @@ fn evolve(bounds: &[(f64, f64)], seeds: &[Vec<f64>], pop: usize, gens: usize, ct
 }
 
 /// Strongest reachable layer shape for a given stress field.
-fn best_shape(setup: &Setup, stresses: &Stresses, base: &FieldSpec, ctl: &Control) -> Result<FieldSpec> {
+fn best_shape(setup: &Setup, stresses: &Cases, base: &FieldSpec, ctl: &Control) -> Result<FieldSpec> {
     let screen = stresses.prune();
     let score = |s: &FieldSpec| -> f64 {
         let f = build_field(setup, s);
         // Slight preference for gentle shapes that need no limiting.
-        screen.judge(|p| f.normal(p)).safety() * (1.0 - 0.02 * (1.0 - f.limited.min(1.0)) - 1e-4 * f.max_slope_deg)
+        screen.safety(|p| f.normal(p)) * (1.0 - 0.02 * (1.0 - f.limited.min(1.0)) - 1e-4 * f.max_slope_deg)
     };
     let with = |mode: FieldMode| FieldSpec { mode, ..base.clone() };
     let t = base.max_angle.clamp(1.0, 60.0).to_radians().tan();
@@ -329,6 +337,185 @@ fn best_shape(setup: &Setup, stresses: &Stresses, base: &FieldSpec, ctl: &Contro
     found.push((free(&x), v * 0.99));
     let best = found.iter().fold(&found[0], |b, c| if c.1 > b.1 * 1.0001 { c } else { b });
     Ok(bake(&build_field(setup, &best.0)))
+}
+
+/// Turned lines must add this much, or the ordinary crossed pattern stays: it copes
+/// better with loads nobody mentioned.
+const LINE_GAIN: f64 = 0.03;
+/// Areas stressed below this share of the critical one keep the ordinary pattern.
+const CALM: f64 = 0.85;
+/// Concentric lines leave seams and gaps where they meet, which the model does not see.
+const OUTLINE_LOSS: f64 = 0.95;
+/// Two directions in turn must differ by at least 30 degrees to count as crossed.
+const CROSS: usize = 4;
+
+/// Sparse patterns that are about two to three times as strong along their lines as
+/// between them (`infill_study --directions`). They are turned with the solid lines.
+/// The gain is not counted, because the infill laws average over directions.
+const DIRECTED: [&str; 5] = ["grid", "rectilinear", "zigzag", "line", "crosshatch"];
+
+/// Best directions of the solid lines for solved stresses, by part and height.
+///
+/// Every choice repeats over a few layers: mostly along one direction with every
+/// fourth layer across it, two directions in turn, or following the outline. Lines
+/// never all run one way, so a knock from the side does not split the part.
+pub(super) fn best_lines(model: &Model, layout: &Layout, field: &Field, sol: &Solution) -> Vec<LineZone> {
+    let v = &model.vox;
+    let phases = v.cols.phases(&layout.shell);
+    let law = &sol.stresses.0[0].law[0];
+    if law.line_s > 0.999 {
+        return vec![];
+    }
+    struct Place {
+        cell: voxel::Cell,
+        weight: f64,
+        /// Load share of the layer bond, and of lines in each direction.
+        layer: f64,
+        line: [f64; BINS],
+    }
+    let places: Vec<Option<Place>> = (0..sol.keep.len())
+        .into_par_iter()
+        .map(|q| {
+            let e = sol.keep[q];
+            let weight = sol.stresses.0[0].weight[q][0];
+            sol.stresses.0[0].phase[q][0].as_ref()?;
+            let n = field.normal(v.center(e));
+            let mut p = Place { cell: phases[v.cell[e] as usize], weight, layer: 0.0, line: [0.0; BINS] };
+            if layout.density >= 0.99 {
+                p.cell[1] = 1.0;
+            }
+            for c in &sol.stresses.0 {
+                let Some(s) = &c.phase[q][0] else { continue };
+                for k in 1..4 {
+                    for sg in [1.0f32, -1.0] {
+                        let s: S6 = std::array::from_fn(|i| (s[0][i] + sg * s[k][i]) as f64);
+                        let (all, mode) = law.utilization(&s, n);
+                        if mode != Mode::InPlane {
+                            p.layer = p.layer.max(all);
+                        }
+                        let bulk = law.bulk(&s, n);
+                        for b in 0..BINS {
+                            p.line[b] = p.line[b].max(bulk.max(law.between(&s, b as u8, n)));
+                        }
+                    }
+                }
+            }
+            Some(p)
+        })
+        .collect();
+    let mut members: Vec<Vec<usize>> = vec![vec![]; v.islands.len()];
+    for (q, p) in places.iter().enumerate() {
+        if p.is_some() {
+            members[v.island[sol.keep[q]] as usize].push(q);
+        }
+    }
+    let critical = sol.stresses.0[0].critical[0];
+    let score = |set: &[usize], f: &Fill| -> f64 {
+        let mut u: Vec<(f64, f64)> = set
+            .iter()
+            .filter_map(|&q| places[q].as_ref())
+            .map(|p| {
+                let hold: f64 = plies(&p.cell, f).iter().map(|(b, w)| w / p.line[b as usize].max(1e-9)).sum();
+                (p.layer.max(1.0 / hold), p.weight)
+            })
+            .collect();
+        quantile(&mut u, critical) / if *f == Fill::Outline { OUTLINE_LOSS } else { 1.0 }
+    };
+    let step = 180.0 / BINS as f64;
+    let mut choices: Vec<Fill> = (0..BINS).map(|k| k as f64 * step).map(|a| Fill::Angles(vec![a, a, a, (a + 90.0) % 180.0])).collect();
+    choices.extend((0..BINS).flat_map(|a| (a + 1..BINS).filter(move |b| (CROSS..=BINS - CROSS).contains(&(b - a))).map(move |b| Fill::Angles(vec![a as f64 * step, b as f64 * step]))));
+    choices.push(Fill::Outline);
+    let best = |set: &[usize]| -> (f64, usize) {
+        let s: Vec<f64> = choices.par_iter().map(|f| score(set, f)).collect();
+        // Near-ties go to the earlier choice, so noise does not decide.
+        (0..s.len()).fold((s[0], 0), |b, k| if s[k] < b.0 * 0.995 { (s[k], k) } else { b })
+    };
+
+    // Follow each limb of the part upwards, joining heights that want the same lines.
+    let overlap = |a: &crate::geom::BBox2, b: &crate::geom::BBox2| {
+        let w = |lo: f64, hi: f64| (hi - lo).max(0.0);
+        let i = w(a.min.x.max(b.min.x), a.max.x.min(b.max.x)) * w(a.min.y.max(b.min.y), a.max.y.min(b.max.y));
+        let area = |b: &crate::geom::BBox2| b.size().x * b.size().y;
+        i / (area(a) + area(b) - i).max(1e-9)
+    };
+    let layers = v.islands.iter().map(|i| i.layer).max().unwrap_or(0) + 1;
+    let mut by_layer: Vec<Vec<usize>> = vec![vec![]; layers];
+    v.islands.iter().enumerate().for_each(|(k, i)| by_layer[i.layer].push(k));
+    let single = by_layer.iter().all(|l| l.len() <= 1);
+    let mut used = vec![false; v.islands.len()];
+    let mut bands: Vec<(Vec<usize>, Vec<usize>, f64, usize)> = vec![];
+    let least = 8.0 * model.setup.process.layer_height;
+    for start in 0..v.islands.len() {
+        if used[start] {
+            continue;
+        }
+        let mut chain = vec![start];
+        used[start] = true;
+        while let Some(next) = by_layer.get(v.islands[*chain.last().unwrap()].layer + 1).and_then(|l| {
+            let b = &v.islands[*chain.last().unwrap()].bounds;
+            l.iter().copied().filter(|&k| !used[k]).map(|k| (k, overlap(b, &v.islands[k].bounds))).filter(|x| x.1 > 0.6).max_by(|a, b| a.1.total_cmp(&b.1))
+        }) {
+            used[next.0] = true;
+            chain.push(next.0);
+        }
+        let mut open: Option<(Vec<usize>, Vec<usize>, f64, usize, f64)> = None;
+        for k in chain {
+            let own = &members[k];
+            if own.is_empty() {
+                if let Some(o) = &mut open {
+                    o.0.push(k);
+                }
+                continue;
+            }
+            let (s, f) = best(own);
+            if let Some((isl, set, _, _, need)) = &mut open {
+                let both: Vec<usize> = set.iter().chain(own).copied().collect();
+                let (s2, f2) = best(&both);
+                let need2 = need.max(s);
+                if s2 <= need2 * 1.03 || (isl.len() as f64) * v.cols.h[2] < least {
+                    isl.push(k);
+                    let isl = std::mem::take(isl);
+                    open = Some((isl, both, s2, f2, need2));
+                    continue;
+                }
+            }
+            if let Some((a, b, c, d, _)) = open.replace((vec![k], own.clone(), s, f, s)) {
+                bands.push((a, b, c, d));
+            }
+        }
+        if let Some((a, b, c, d, _)) = open {
+            bands.push((a, b, c, d));
+        }
+    }
+    let top = bands.iter().map(|b| b.2).fold(0.0, f64::max);
+    let round = |x: f64| (x * 100.0).round() / 100.0;
+    bands
+        .into_iter()
+        .filter(|(_, set, s, _)| {
+            let plain = score(set, &layout.solid);
+            plain > top * CALM && *s < plain * 0.99
+        })
+        .map(|(isl, _, _, f)| {
+            let z = isl.iter().map(|&k| v.islands[k].layer).fold((usize::MAX, 0), |a, l| (a.0.min(l), a.1.max(l)));
+            let mut b = crate::geom::BBox2::EMPTY;
+            isl.iter().for_each(|&k| {
+                b.add(v.islands[k].bounds.min);
+                b.add(v.islands[k].bounds.max);
+            });
+            let half = 0.5 * v.cols.h[2];
+            let (angles, outline) = match &choices[f] {
+                Fill::Angles(a) => (a.clone(), false),
+                _ => (vec![], true),
+            };
+            LineZone {
+                // Layers near the top can end up slightly above the mesh.
+                z: [round(v.height(z.0) - half), round(v.height(z.1) + half + if z.1 + 1 == layers { 1.0 } else { 0.0 })],
+                area: (!single).then(|| [b.min.x - 0.5, b.min.y - 0.5, b.max.x + 0.5, b.max.y + 0.5].map(round)),
+                angles,
+                outline,
+            }
+        })
+        .collect()
 }
 
 const FLAT_NOTE: &str = "Curved layers would add less than 3% here, so flat layers are recommended.";
@@ -402,7 +589,7 @@ pub fn optimize(setup: Setup, p: &OptimizeParams, ctl: &Control) -> Result<Optim
     let try_plan = |q: Process, chosen: &mut Option<(Process, Solution, f64)>| -> Result<()> {
         let s = coarse.solve(&shape_field, &Layout::new(&q, setup.printer), Some(&quick.u), &Control { progress: &|_, _| {}, ..c })?;
         // The new layout may favour another shape, so judge the original one as well.
-        let v = s.verdict.safety().max(s.stresses.judge(|p| base_field.normal(p)).safety());
+        let v = s.verdict().safety().max(s.stresses.safety(|p| base_field.normal(p)));
         if chosen.as_ref().is_none_or(|b| v > b.2 * 1.001) {
             *chosen = Some((q, s, v));
         }
@@ -434,9 +621,39 @@ pub fn optimize(setup: Setup, p: &OptimizeParams, ctl: &Control) -> Result<Optim
         }
     }
     c.step(1.0);
-    let (tuned, tuned_solution, _) = chosen.map_or((process.clone(), None, 0.0), |c| (c.0, Some(c.1), c.2));
+    let (tuned, mut tuned_solution, _) = chosen.map_or((process.clone(), None, 0.0), |c| (c.0, Some(c.1), c.2));
     let stresses = tuned_solution.as_ref().map_or(&quick.stresses, |s| &s.stresses);
-    let shape2 = best_shape(&setup, stresses, &base_spec, &ctl.part("Refining layer shape", 0.5, 0.65))?;
+    let shape2 = best_shape(&setup, stresses, &base_spec, &ctl.part("Refining layer shape", 0.5, 0.62))?;
+
+    // Line directions for the current settings and for the tuned ones. New lines shift
+    // the stress a little, so the search is repeated once on the result.
+    let c = ctl.part("Turning lines along the load", 0.62, 0.65);
+    let turn = |q: &Process, s: &Solution| -> Result<Vec<LineZone>> {
+        let l = Layout::new(q, setup.printer);
+        let first = best_lines(&coarse, &l, &base_field, s);
+        if first.is_empty() {
+            return Ok(first);
+        }
+        let quiet = Control { progress: &|_, _| {}, ..c };
+        let a = coarse.solve_lines(&base_field, &l, &first, Some(&s.u), &quiet)?;
+        let second = best_lines(&coarse, &l, &base_field, &a);
+        if second == first || second.is_empty() {
+            return Ok(first);
+        }
+        let b = coarse.solve_lines(&base_field, &l, &second, Some(&a.u), &quiet)?;
+        Ok(if b.verdict().safety() > a.verdict().safety() * 1.005 { second } else { first })
+    };
+    let lines = turn(process, &quick)?;
+    let tuned_lines = if tuned == *process { lines.clone() } else { tuned_solution.take().map_or(Ok(vec![]), |s| turn(&tuned, &s))? };
+
+    let along = |q: &Process, l: &[LineZone]| {
+        let mut q = q.clone();
+        if let Some(a) = l.iter().find_map(|z| z.angles.first()).filter(|_| DIRECTED.contains(&q.sparse_infill_pattern.as_str())) {
+            q.infill_direction = a.rem_euclid(90.0);
+        }
+        q
+    };
+    let (turned_process, turned_tuned) = (along(process, &lines), along(&tuned, &tuned_lines));
 
     // Final checks on the fine grid.
     let model = Model::new(setup, &p.case, FINE)?;
@@ -451,68 +668,99 @@ pub fn optimize(setup: Setup, p: &OptimizeParams, ctl: &Control) -> Result<Optim
         if q.sparse_infill_pattern != process.sparse_infill_pattern {
             m.insert("sparse_infill_pattern".into(), json!(q.sparse_infill_pattern));
         }
+        if q.infill_direction != process.infill_direction {
+            m.insert("infill_direction".into(), json!(q.infill_direction));
+        }
         m
     };
-    let check = |label: &str, spec: &FieldSpec, q: &Process, guess: Option<&[f64]>, c: &Control| -> Result<(Candidate, Solution)> {
+    let check = |label: &str, spec: &FieldSpec, q: &Process, lines: &[LineZone], guess: Option<&[Vec<f64>]>, c: &Control| -> Result<(Candidate, Solution)> {
         let f = build_field(&setup, spec);
-        let s = model.solve(&f, &Layout::new(q, setup.printer), guess, c)?;
+        let s = model.solve_lines(&f, &Layout::new(q, setup.printer), lines, guess, c)?;
         let cand = Candidate {
             label: label.into(),
             field: spec.clone(),
             settings: changed(q),
-            safety_factor: s.verdict.safety(),
-            failure_mode: s.verdict.mode,
+            lines: lines.to_vec(),
+            safety_factor: s.verdict().safety(),
+            failure_mode: s.verdict().mode,
             mass_g: s.mass_g,
             max_slope_deg: f.max_slope_deg,
             converged: s.converged,
         };
         Ok((cand, s))
     };
-    let (baseline, base) = check("Current settings", &base_spec, process, None, &ctl.part("Verifying", 0.65, 0.75))?;
+    let (baseline, base) = check("Current settings", &base_spec, process, setup.lines, None, &ctl.part("Verifying", 0.65, 0.75))?;
     // Part orientation: layers along each world axis, same stress as the baseline.
+    // Which way lines would run on a turned part is unknown, so all ways count equally.
+    let anyhow = base.stresses.with_plies(|_, _| Plies::even());
     let orientations: Vec<Orientation> = [Face::PosZ, Face::NegZ, Face::PosX, Face::NegX, Face::PosY, Face::NegY]
         .into_iter()
         .map(|up| {
             let mut n = [0.0; 3];
             n[up.index() / 2] = 1.0;
-            Orientation { up, safety_factor: base.stresses.judge(|_| n).safety() }
+            Orientation { up, safety_factor: if up == Face::PosZ { &base.stresses } else { &anyhow }.safety(|_| n) }
         })
         .collect();
 
-    let mut jobs: Vec<(&str, &FieldSpec, &Process)> = vec![];
+    let now = setup.lines;
+    let mut jobs: Vec<(&str, &FieldSpec, &Process, &[LineZone])> = vec![];
     let has_settings = !changed(&tuned).is_empty();
     let flat = FieldSpec { mode: FieldMode::Planar, ..base_spec.clone() };
     if flat != base_spec {
-        jobs.push(("Flat layers", &flat, process));
+        jobs.push(("Flat layers", &flat, process, now));
         if has_settings {
-            jobs.push(("Flat layers, walls and infill", &flat, &tuned));
+            jobs.push(("Flat layers, walls and infill", &flat, &tuned, now));
         }
     }
     if shape != base_spec && shape != flat {
-        jobs.push(("Layer shape only", &shape, process));
+        jobs.push(("Layer shape only", &shape, process, now));
     }
     if has_settings {
-        jobs.push(("Walls and infill only", &base_spec, &tuned));
+        jobs.push(("Walls and infill only", &base_spec, &tuned, now));
         if shape != base_spec && shape != flat {
-            jobs.push(("Layer shape, walls and infill", &shape, &tuned));
+            jobs.push(("Layer shape, walls and infill", &shape, &tuned, now));
         }
         if shape2 != base_spec && shape2 != shape && shape2 != flat {
-            jobs.push(("Refined layer shape, walls and infill", &shape2, &tuned));
+            jobs.push(("Refined layer shape, walls and infill", &shape2, &tuned, now));
+        }
+    }
+    if lines != now {
+        jobs.push(("Line direction only", &base_spec, &turned_process, &lines));
+    }
+    if tuned_lines != now {
+        if has_settings {
+            jobs.push(("Line direction, walls and infill", &base_spec, &turned_tuned, &tuned_lines));
+        }
+        if flat != base_spec {
+            jobs.push(("Flat layers, line direction, walls and infill", &flat, &turned_tuned, &tuned_lines));
+        }
+        if shape2 != base_spec && shape2 != flat {
+            jobs.push(("Layer shape, line direction, walls and infill", &shape2, &turned_tuned, &tuned_lines));
         }
     }
     let mut candidates = vec![];
     let n = jobs.len() as f64;
-    for (i, (label, spec, q)) in jobs.into_iter().enumerate() {
+    for (i, (label, spec, q, l)) in jobs.into_iter().enumerate() {
         let c = ctl.part("Verifying", 0.75 + 0.25 * i as f64 / n, 0.75 + 0.25 * (i + 1) as f64 / n);
-        candidates.push(check(label, spec, q, Some(&base.u), &c)?.0);
+        candidates.push(check(label, spec, q, l, Some(&base.u), &c)?.0);
     }
     candidates.sort_by(|a, b| b.safety_factor.total_cmp(&a.safety_factor));
 
     let mut notes = model.vox.warnings.clone();
     notes.push("Safety factors are model predictions from estimated material data, not measurements. Test critical parts.".into());
     let all: Vec<Candidate> = std::iter::once(&baseline).chain(&candidates).cloned().collect();
-    let best = if baseline.converged { pick(&all, &base_spec) } else { &all[0] };
-    let kept = std::ptr::eq(best, &all[0]);
+    let twin = |c: &Candidate| {
+        let same = |a: &Map<String, Value>, b: &Map<String, Value>| a.iter().filter(|x| x.0 != "infill_direction").eq(b.iter().filter(|x| x.0 != "infill_direction"));
+        all.iter().find(|t| t.lines == now && t.field == c.field && same(&t.settings, &c.settings)).unwrap_or(&all[0]).safety_factor
+    };
+    // Turned lines only count where they clearly beat the same setup without them.
+    let worth: Vec<Candidate> = all
+        .iter()
+        .filter(|c| c.lines == now || c.safety_factor > twin(c) * (1.0 + LINE_GAIN))
+        .cloned()
+        .collect();
+    let best = if baseline.converged { pick(&worth, &base_spec) } else { &worth[0] };
+    let kept = std::ptr::eq(best, &worth[0]);
     let gain = best.safety_factor / baseline.safety_factor - 1.0;
     if kept {
         notes.push("No printable change improved the predicted strength by enough to matter, so the current settings are kept.".into());
@@ -522,6 +770,11 @@ pub fn optimize(setup: Setup, p: &OptimizeParams, ctl: &Control) -> Result<Optim
             notes.push("The infill pattern was chosen from simulated coefficients that assume perfect bonds; differences between similar patterns are uncertain.".into());
         }
     }
+    if best.lines != now {
+        notes.push(format!("Turning the lines along the load accounts for {:+.0}%. This rests on how well neighboring lines bond, which varies between printers and filaments.", (best.safety_factor / twin(best) - 1.0) * 100.0));
+    } else if setup.filament.mech_line_strength < 99.9 {
+        notes.push("Turning the solid lines along the load would add less than 3% here, so their directions stay as they are.".into());
+    }
     if best.field.mode == FieldMode::Planar {
         let steep = all.iter().filter(|c| c.field.mode != FieldMode::Planar && c.safety_factor > best.safety_factor * (1.0 + CURVE_GAIN)).map(|c| c.max_slope_deg).fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))));
         notes.push(match steep {
@@ -529,7 +782,7 @@ pub fn optimize(setup: Setup, p: &OptimizeParams, ctl: &Control) -> Result<Optim
             None => FLAT_NOTE.into(),
         });
     }
-    let shape_gain = candidates.iter().filter(|c| c.settings.is_empty() && c.field.mode != FieldMode::Planar).map(|c| c.safety_factor / baseline.safety_factor - 1.0).fold(0.0, f64::max);
+    let shape_gain = candidates.iter().filter(|c| c.settings.is_empty() && c.lines == now && c.field.mode != FieldMode::Planar).map(|c| c.safety_factor / baseline.safety_factor - 1.0).fold(0.0, f64::max);
     if !kept && best.field.mode != FieldMode::Planar && best.field != base_spec && shape_gain < 0.05 {
         notes.push(format!("Layer shape alone changes strength by {:+.0}%. Most of the gain comes from walls and infill.", shape_gain * 100.0));
     }
@@ -547,7 +800,7 @@ pub fn optimize(setup: Setup, p: &OptimizeParams, ctl: &Control) -> Result<Optim
         );
     }
     notes.extend(material_note(setup.filament));
-    let best = Best { field: best.field.clone(), settings: best.settings.clone(), safety_factor: best.safety_factor };
+    let best = Best { field: best.field.clone(), settings: best.settings.clone(), lines: (best.lines != now).then(|| best.lines.clone()), safety_factor: best.safety_factor };
     ctl.part("Verifying", 0.99, 1.0).step(1.0);
     Ok(OptimizeReport { baseline, candidates, best, gain, orientations, notes })
 }
@@ -558,7 +811,7 @@ mod tests {
 
     fn candidate(mode: FieldMode, slope: f64, safety_factor: f64) -> Candidate {
         let field = FieldSpec { mode, angle: slope, ..Default::default() };
-        Candidate { label: String::new(), field, settings: Map::new(), safety_factor, failure_mode: Mode::InPlane, mass_g: 1.0, max_slope_deg: slope, converged: true }
+        Candidate { label: String::new(), field, settings: Map::new(), lines: vec![], safety_factor, failure_mode: Mode::InPlane, mass_g: 1.0, max_slope_deg: slope, converged: true }
     }
 
     #[test]

@@ -30,12 +30,13 @@ pub use material::{infill_law, InfillLaw, Law, Mode, Phase, INFILL_LAWS};
 pub use search::{optimize, sweep, Best, Candidate, OptimizeParams, OptimizeReport, Orientation, SweepParams, SweepReport, SweepRow};
 
 use crate::field::{Field, FieldMode, FieldSpec};
+use crate::lines::LineZone;
 use crate::mesh::{Mesh, V3};
 use crate::settings::{Filament, Printer, Process};
 use crate::walls::spacing;
 use crate::{Error, Result};
 use fea::{Element, Problem};
-use material::{mul6, von_mises, M6, S6};
+use material::{bin, mul6, von_mises, Plies, M6, S6};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -46,6 +47,7 @@ use voxel::{Shell, Voxels};
 pub const SHELL_SHARE: f64 = 2e-3;
 pub const INFILL_SHARE: f64 = 0.03;
 pub const CRITICAL_VOXELS: f64 = 3.0;
+const MAX_CASES: usize = 12;
 /// Reported when the loads cause no meaningful stress.
 pub const MAX_SAFETY: f64 = 1000.0;
 /// Default element count for `analyze` and final checks.
@@ -94,6 +96,10 @@ pub enum Pick {
 pub struct Load {
     pub pick: Pick,
     pub force: V3,
+    /// Loads with the same number act together. Different numbers are separate
+    /// situations: the part must survive each of them on its own.
+    #[serde(default)]
+    pub case: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -123,7 +129,32 @@ impl LoadCase {
         if self.loads.iter().all(|l| l.force == [0.0; 3]) {
             return bad("All loads are zero.");
         }
+        let n = self.numbers();
+        if n.len() > MAX_CASES {
+            return bad("At most 12 separate load cases can be analyzed together.");
+        }
+        if let Some(k) = n.iter().find(|n| self.loads.iter().filter(|l| l.case == **n).all(|l| l.force == [0.0; 3])) {
+            return bad(&format!("Load case {k} has no force."));
+        }
         Ok(())
+    }
+    /// Loads in one case that add up to almost nothing, which hides them from the result
+    /// unless the user really means to squeeze or stretch the part.
+    fn cancelled(&self) -> Option<String> {
+        self.numbers().into_iter().find_map(|k| {
+            let l: Vec<V3> = self.loads.iter().filter(|l| l.case == k).map(|l| l.force).collect();
+            let size = |f: V3| crate::mesh::dot(f, f).sqrt();
+            let sum = l.iter().fold([0.0; 3], |s, f| [s[0] + f[0], s[1] + f[1], s[2] + f[2]]);
+            (l.len() > 1 && size(sum) < 0.1 * l.iter().map(|f| size(*f)).sum::<f64>())
+                .then(|| "Loads that act together almost cancel out. If they happen at different moments, set them to act one at a time, or this result is far too optimistic.".into())
+        })
+    }
+    /// Load case numbers in use, ascending.
+    fn numbers(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.loads.iter().map(|l| l.case).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
     }
 }
 
@@ -134,6 +165,8 @@ pub struct Setup<'a> {
     pub process: &'a Process,
     pub filament: &'a Filament,
     pub printer: &'a Printer,
+    /// Line directions of this part, in plate coordinates. Empty: as set in the print settings.
+    pub lines: &'a [LineZone],
 }
 
 /// Cancellation and progress. `progress` receives a stage name and a fraction from 0 to 1.
@@ -181,14 +214,29 @@ pub struct Cloud {
     /// Local share of the failure load, worse of shell and infill. Single voxels can
     /// exceed the inverse of the safety factor, which needs a critical volume.
     pub utilization: String,
+    /// Of the load case that governs.
     pub displacement: String,
 }
 
+/// Result for one load case on its own.
+#[derive(Clone, Debug, Serialize)]
+pub struct CaseResult {
+    pub case: u32,
+    pub safety_factor: f64,
+    pub failure_mode: Mode,
+    pub failure_region: Region,
+    pub critical_point: V3,
+    pub max_displacement: f64,
+}
+
+/// Everything outside `cases` is for the load case with the lowest safety factor.
 #[derive(Clone, Debug, Serialize)]
 pub struct StrengthReport {
     pub safety_factor: f64,
     pub failure_mode: Mode,
     pub failure_region: Region,
+    pub case: u32,
+    pub cases: Vec<CaseResult>,
     /// Most loaded voxel of the failing region.
     pub critical_point: V3,
     /// Largest nodal displacement, mm.
@@ -211,6 +259,52 @@ struct Layout {
     shell: Shell,
     density: f64,
     pattern: String,
+    solid: Fill,
+}
+/// Directions of the solid lines inside the walls.
+#[derive(Clone, Debug, PartialEq)]
+enum Fill {
+    Angles(Vec<f64>),
+    Outline,
+    Mixed,
+}
+impl Fill {
+    fn of(z: &LineZone) -> Fill {
+        if z.outline { Fill::Outline } else { Fill::Angles(z.angles.clone()) }
+    }
+}
+/// What `plan` prints in solid areas without a line plan. Top and bottom surfaces
+/// may use another pattern; the inner solid layers outnumber them.
+fn default_fill(p: &Process) -> Fill {
+    let a = p.infill_direction;
+    match p.internal_solid_infill_pattern.as_str() {
+        "alignedrectilinear" => Fill::Angles(vec![a]),
+        "concentric" => Fill::Outline,
+        "monotonic" | "monotonicline" | "rectilinear" | "zigzag" => Fill::Angles(vec![a, a + 90.0]),
+        _ => Fill::Mixed,
+    }
+}
+/// Directions of the solid material in one voxel.
+fn plies(c: &voxel::Cell, fill: &Fill) -> Plies {
+    let mut p = Plies::default();
+    let round = c[3].hypot(c[4]) > 0.35;
+    let along = bin((0.5 * c[4].atan2(c[3])).to_degrees() as f64);
+    let outline = |p: &mut Plies, w: f64| {
+        if round { p.add(along, w) } else { (0..4).for_each(|k| p.add(k * 6, w / 4.0)) }
+    };
+    let wall = if c[1] > 0.0 { (c[2] / c[1]).clamp(0.0, 1.0) as f64 } else { 0.0 };
+    match fill {
+        Fill::Outline => outline(&mut p, 1.0),
+        Fill::Angles(a) => {
+            outline(&mut p, wall);
+            a.iter().for_each(|x| p.add(bin(*x), (1.0 - wall) / a.len() as f64));
+        }
+        Fill::Mixed => {
+            outline(&mut p, wall);
+            Plies::even().iter().for_each(|(b, w)| p.add(b, w * (1.0 - wall)));
+        }
+    }
+    p
 }
 impl Layout {
     fn new(p: &Process, printer: &Printer) -> Layout {
@@ -225,6 +319,7 @@ impl Layout {
             },
             density: (p.sparse_infill_density / 100.0).clamp(0.0, 1.0),
             pattern: p.sparse_infill_pattern.clone(),
+            solid: default_fill(p),
         }
     }
 }
@@ -250,6 +345,8 @@ struct Stresses {
     weight: Vec<[f64; 2]>,
     /// Shell and infill stress; `None` where a phase is absent.
     phase: Vec<[Option<Stress>; 2]>,
+    /// Line directions of the shell.
+    plies: Vec<Plies>,
     law: [Phase; 2],
     /// Volume of each phase that must fail.
     critical: [f64; 2],
@@ -297,7 +394,7 @@ fn quantile(v: &mut [(f64, f64)], critical: f64) -> f64 {
 
 impl Stresses {
     fn check(&self, e: usize, k: usize, n: V3) -> Option<(f64, Mode)> {
-        self.phase[e][k].as_ref().map(|s| worst(s, |s| self.law[k].utilization(s, n)))
+        self.phase[e][k].as_ref().map(|s| worst(s, |s| if k == 0 { self.law[0].laid_utilization(s, n, &self.plies[e]) } else { self.law[1].utilization(s, n) }))
     }
     /// Worst utilization of either phase.
     fn element(&self, e: usize, n: V3) -> f64 {
@@ -320,7 +417,7 @@ impl Stresses {
         let q: [f64; 2] = std::array::from_fn(|k| self.phase_quantile(k, |e| all[e][k].map(|r| r.0)));
         let k = (q[1] > q[0]) as usize;
         // Mode by volume among everything at or beyond the limit; place by the peak.
-        let mut votes = [(Mode::InPlane, 0.0), (Mode::Tension, 0.0), (Mode::Shear, 0.0)];
+        let mut votes = [(Mode::InPlane, 0.0), (Mode::Lines, 0.0), (Mode::Tension, 0.0), (Mode::Shear, 0.0)];
         let mut peak = (0.0, [0.0; 3]);
         for (e, r) in all.iter().enumerate() {
             let Some((u, m)) = r[k] else { continue };
@@ -344,7 +441,7 @@ impl Stresses {
             let bound = |(s, l): (&Option<Stress>, &Phase)| -> f64 {
                 // The Frobenius norm bounds the traction on any plane, and von Mises to sqrt(3/2).
                 // Twice that covers the directional scaling of infill.
-                let weakest = l.s_z.min(l.s_shear).min(l.s_xy / 2.5).min(l.y_z / 2.5).min(l.y_shear / 1.5);
+                let weakest = l.s_z.min(l.s_shear).min(l.s_xy / 2.5).min(l.y_z / 2.5).min(l.y_shear / 1.5).min(l.line_s * l.s_xy * 0.64);
                 s.as_ref().map_or(0.0, |s| worst(s, |s| ((0..6).map(|i| s[i] * s[i] * if i < 3 { 1.0 } else { 2.0 }).sum::<f64>().sqrt() / weakest, Mode::InPlane)).0)
             };
             self.phase[e].iter().zip(&self.law).map(bound).fold(0.0, f64::max)
@@ -354,24 +451,54 @@ impl Stresses {
             pos: keep.iter().map(|&e| self.pos[e]).collect(),
             weight: keep.iter().map(|&e| self.weight[e]).collect(),
             phase: keep.iter().map(|&e| self.phase[e]).collect(),
+            plies: keep.iter().map(|&e| self.plies[e]).collect(),
             ..*self
         }
     }
 }
 
-struct Solution {
-    u: Vec<f64>,
-    iterations: usize,
-    converged: bool,
-    stresses: Stresses,
-    /// Utilization of every element, for display.
-    all: Vec<f64>,
-    von_mises: f64,
-    verdict: Verdict,
-    mass_g: f64,
+/// The solved stresses of every load case.
+struct Cases(Vec<Stresses>);
+impl Cases {
+    /// The case that comes closest to failure, by position, with its verdict.
+    fn judge(&self, normal: impl Fn(V3) -> V3 + Sync) -> (usize, Verdict) {
+        self.0.iter().map(|s| s.judge(&normal)).enumerate().reduce(|a, b| if b.1.utilization > a.1.utilization { b } else { a }).unwrap()
+    }
+    fn safety(&self, normal: impl Fn(V3) -> V3 + Sync) -> f64 {
+        self.judge(normal).1.safety()
+    }
+    fn prune(&self) -> Cases {
+        Cases(self.0.iter().map(Stresses::prune).collect())
+    }
+    /// The same stresses with other line directions, one per kept element of a case.
+    fn with_plies(&self, plies: impl Fn(usize, usize) -> Plies) -> Cases {
+        Cases(self.0.iter().enumerate().map(|(c, s)| Stresses { plies: (0..s.pos.len()).map(|e| plies(c, e)).collect(), pos: s.pos.clone(), weight: s.weight.clone(), phase: s.phase.clone(), ..*s }).collect())
+    }
 }
 
-/// One part with one load case on one voxel grid.
+struct Solution {
+    /// Displacements per load case.
+    u: Vec<Vec<f64>>,
+    iterations: usize,
+    converged: bool,
+    stresses: Cases,
+    /// Elements that `stresses` holds.
+    keep: Vec<usize>,
+    /// Worst utilization of every element over all cases, for display.
+    all: Vec<f64>,
+    von_mises: f64,
+    /// Verdict of each case, and the one that governs.
+    verdicts: Vec<Verdict>,
+    worst: usize,
+    mass_g: f64,
+}
+impl Solution {
+    fn verdict(&self) -> &Verdict {
+        &self.verdicts[self.worst]
+    }
+}
+
+/// One part with its load cases on one voxel grid.
 struct Model<'a> {
     setup: Setup<'a>,
     vox: Voxels,
@@ -387,12 +514,22 @@ impl<'a> Model<'a> {
         Ok(Model { setup, vox: Voxels::new(setup.mesh, case, target)? })
     }
     /// `density` is the printed volume fraction of the infill.
-    fn mass_of(&self, phases: &[[f32; 2]], density: f64) -> f64 {
+    fn mass_of(&self, phases: &[voxel::Cell], density: f64) -> f64 {
         let v: f64 = phases.iter().map(|p| p[0] as f64 * (p[1] as f64 + (1.0 - p[1] as f64) * density)).sum();
         v * self.vox.cell_volume() * self.setup.filament.filament_density / 1000.0
     }
 
-    fn solve(&self, field: &Field, layout: &Layout, guess: Option<&[f64]>, ctl: &Control) -> Result<Solution> {
+    /// Fill of each island under a line plan.
+    fn fills(&self, layout: &Layout, lines: &[LineZone]) -> Vec<Fill> {
+        let v = &self.vox;
+        v.islands.iter().map(|i| crate::lines::find(lines, &i.bounds, v.height(i.layer)).map_or(layout.solid.clone(), Fill::of)).collect()
+    }
+
+    fn solve(&self, field: &Field, layout: &Layout, guess: Option<&[Vec<f64>]>, ctl: &Control) -> Result<Solution> {
+        self.solve_lines(field, layout, self.setup.lines, guess, ctl)
+    }
+
+    fn solve_lines(&self, field: &Field, layout: &Layout, lines: &[LineZone], guess: Option<&[Vec<f64>]>, ctl: &Control) -> Result<Solution> {
         ctl.check()?;
         let (v, h) = (&self.vox, self.vox.cols.h);
         let phases = v.cols.phases(&layout.shell);
@@ -407,26 +544,31 @@ impl<'a> Model<'a> {
         };
         // Fully dense infill is the same solid as the shell.
         let share = |e: usize| if layout.density >= 0.99 { 1.0 } else { phases[v.cell[e] as usize][1] as f64 };
+        let fills = self.fills(layout, lines);
+        let laid: Vec<Plies> = (0..v.cell.len()).into_par_iter().map(|e| plies(&phases[v.cell[e] as usize], &fills[v.island[e] as usize])).collect();
         let normals: Vec<V3> = (0..v.cell.len()).into_par_iter().map(|e| field.normal(v.center(e))).collect();
 
         // Elements with nearly equal normal and shell share reuse one matrix.
         // Rounding affects stiffness only; failure uses exact normals.
-        let mut index: HashMap<(i32, i32, i32), u32> = HashMap::new();
-        let mut kinds: Vec<(V3, f64)> = vec![];
+        let mut index: HashMap<(i32, i32, i32, u64), u32> = HashMap::new();
+        let mut kinds: Vec<(V3, f64, Plies)> = vec![];
+        let directed = law[0].line_e <= 0.999;
         let mat: Vec<u32> = (0..v.cell.len())
             .map(|e| {
                 let (n, s) = (normals[e], (share(e) * 12.0).round());
-                let key = ((n[0] / n[2] / 0.04).round() as i32, (n[1] / n[2] / 0.04).round() as i32, s as i32);
+                let (rough, mark) = if directed { rough(&laid[e]) } else { Default::default() };
+                let key = ((n[0] / n[2] / 0.04).round() as i32, (n[1] / n[2] / 0.04).round() as i32, s as i32, mark);
                 *index.entry(key).or_insert_with(|| {
-                    kinds.push((n, s / 12.0));
+                    kinds.push((n, s / 12.0, rough));
                     kinds.len() as u32 - 1
                 })
             })
             .collect();
         let made: Vec<(Element, [M6; 2])> = kinds
             .par_iter()
-            .map(|&(n, s)| {
-                let (a, b) = (law[0].stiffness(n), filler.stiffness(n));
+            .map(|(n, s, p)| {
+                let (n, s) = (*n, *s);
+                let (a, b) = (law[0].laid(p, n), filler.stiffness(n));
                 let c: M6 = std::array::from_fn(|i| std::array::from_fn(|j| s * a[i][j] + (1.0 - s) * b[i][j]));
                 (Element::new(&c, h), [a, b])
             })
@@ -439,13 +581,30 @@ impl<'a> Model<'a> {
             nodes: &v.nodes,
             node_coord: &v.node_coord,
             fixed: &v.fixed,
-            force: &v.force,
             elements: &elements,
             mat: &mat,
             scale: &scale,
         };
-        let fea::Solved { u, iterations, converged } = fea::solve(&problem, guess, ctl)?;
+        let mut system = fea::System::new(&problem);
+        let count = v.force.len();
+        let (mut u, mut iterations, mut converged) = (vec![], 0, true);
+        for (k, f) in v.force.iter().enumerate() {
+            let c = ctl.part(ctl.stage, k as f64 / count as f64, (k + 1) as f64 / count as f64);
+            let r = system.solve(f, guess.and_then(|g| g.get(k)).map(Vec::as_slice), fea::TOLERANCE, &c)?;
+            iterations += r.iterations;
+            converged &= r.converged;
+            u.push(r.u);
+        }
+        drop(system);
 
+        // Mostly empty voxels repeat what their neighbours show, with more noise.
+        let mut keep: Vec<usize> = (0..v.cell.len()).filter(|&e| v.fill[e] >= 0.5 && !v.near_bc[e]).collect();
+        if keep.is_empty() {
+            keep = (0..v.cell.len()).collect();
+        }
+        let mut all = vec![0.0f64; v.cell.len()];
+        let mut cases = vec![];
+        for u in &u {
         let phase: Vec<[Option<Stress>; 2]> = (0..v.cell.len())
             .into_par_iter()
             .map(|e| {
@@ -464,27 +623,45 @@ impl<'a> Model<'a> {
             pos: (0..v.cell.len()).map(|e| v.center(e)).collect(),
             weight: (0..v.cell.len()).map(|e| [share(e), 1.0 - share(e)].map(|s| s * v.fill[e] as f64)).collect(),
             phase,
+            plies: laid.clone(),
             law,
             critical: [0.0; 2],
         };
-        let all: Vec<f64> = (0..v.cell.len()).into_par_iter().map(|e| full.element(e, normals[e])).collect();
-        // Mostly empty voxels repeat what their neighbours show, with more noise.
-        let mut keep: Vec<usize> = (0..all.len()).filter(|&e| v.fill[e] >= 0.5 && !v.near_bc[e]).collect();
-        if keep.is_empty() {
-            keep = (0..all.len()).collect();
-        }
+        all.par_iter_mut().enumerate().for_each(|(e, a)| *a = a.max(full.element(e, normals[e])));
         let weight: Vec<[f64; 2]> = keep.iter().map(|&e| full.weight[e]).collect();
-        let stresses = Stresses {
+        cases.push(Stresses {
             critical: std::array::from_fn(|k| (weight.iter().map(|w| w[k]).sum::<f64>() * [SHELL_SHARE, INFILL_SHARE][k]).max(CRITICAL_VOXELS)),
             pos: keep.iter().map(|&e| full.pos[e]).collect(),
             phase: keep.iter().map(|&e| full.phase[e]).collect(),
+            plies: keep.iter().map(|&e| full.plies[e]).collect(),
             weight,
             law,
-        };
-        let von_mises = stresses.phase_quantile(0, |e| stresses.phase[e][0].as_ref().map(|s| worst(s, |s| (von_mises(s), Mode::InPlane)).0));
-        let verdict = stresses.judge(|p| field.normal(p));
-        Ok(Solution { u, iterations, converged, stresses, all, von_mises, verdict, mass_g })
+        });
+        }
+        let verdicts: Vec<Verdict> = cases.iter().map(|s| s.judge(|p| field.normal(p))).collect();
+        let worst = (0..count).fold(0, |b, k| if verdicts[k].utilization > verdicts[b].utilization { k } else { b });
+        let stresses = &cases[worst];
+        let von_mises = stresses.phase_quantile(0, |e| stresses.phase[e][0].as_ref().map(|s| self::worst(s, |s| (von_mises(s), Mode::InPlane)).0));
+        Ok(Solution { u, iterations, converged, stresses: Cases(cases), keep, all, von_mises, verdicts, worst, mass_g })
     }
+}
+
+/// Directions rounded for the stiffness, so that elements can share matrices: steps of
+/// 15 degrees and shares of a quarter. Failure uses the exact directions.
+fn rough(p: &Plies) -> (Plies, u64) {
+    let mut parts = [0.0f64; 12];
+    p.iter().for_each(|(b, w)| parts[(b as usize).div_ceil(2) % 12] += w);
+    let (mut out, mut mark) = (Plies::default(), 0);
+    let q = parts.map(|w| (w * 4.0).round());
+    let sum: f64 = q.iter().sum();
+    if sum == 0.0 {
+        return (Plies::even(), 1);
+    }
+    for (i, w) in q.iter().enumerate() {
+        out.add(i as u8 * 2, w / sum);
+        mark |= (*w as u64) << (i * 4);
+    }
+    (out, mark)
 }
 
 /// Safety factor of the part as currently configured.
@@ -502,10 +679,11 @@ pub fn analyze(setup: Setup, case: &LoadCase, ctl: &Control) -> Result<StrengthR
     for e in 0..n {
         pos.extend(v.center(e).map(|x| x as f32));
         for k in 0..3 {
-            disp.push((v.nodes[e].iter().map(|&i| s.u[i as usize * 3 + k]).sum::<f64>() / 8.0) as f32);
+            disp.push((v.nodes[e].iter().map(|&i| s.u[s.worst][i as usize * 3 + k]).sum::<f64>() / 8.0) as f32);
         }
     }
     let mut warnings = v.warnings.clone();
+    warnings.extend(case.cancelled());
     if !s.converged {
         warnings.push("The solver did not converge. Treat this result as unreliable.".into());
     }
@@ -525,19 +703,28 @@ pub fn analyze(setup: Setup, case: &LoadCase, ctl: &Control) -> Result<StrengthR
     }
     warnings.extend(material_note(setup.filament));
     ctl.part("Solving", 0.95, 1.0).step(1.0);
+    let moves = |k: usize| s.u[k].chunks(3).map(|u| crate::mesh::dot([u[0], u[1], u[2]], [u[0], u[1], u[2]]).sqrt()).fold(0.0, f64::max);
+    let w = s.verdict();
     Ok(StrengthReport {
-        safety_factor: s.verdict.safety(),
-        failure_mode: s.verdict.mode,
-        failure_region: s.verdict.region,
-        critical_point: s.verdict.at,
-        max_displacement: s.u.chunks(3).map(|u| crate::mesh::dot([u[0], u[1], u[2]], [u[0], u[1], u[2]]).sqrt()).fold(0.0, f64::max),
+        safety_factor: w.safety(),
+        failure_mode: w.mode,
+        failure_region: w.region,
+        case: v.case[s.worst],
+        cases: s
+            .verdicts
+            .iter()
+            .enumerate()
+            .map(|(k, r)| CaseResult { case: v.case[k], safety_factor: r.safety(), failure_mode: r.mode, failure_region: r.region, critical_point: r.at, max_displacement: moves(k) })
+            .collect(),
+        critical_point: w.at,
+        max_displacement: moves(s.worst),
         max_von_mises: s.von_mises,
         mass_g: s.mass_g,
         voxel: v.cols.h.iter().sum::<f64>() / 3.0,
         elements: n,
         iterations: s.iterations,
         converged: s.converged,
-        hint: hint(&s.verdict, &field),
+        hint: hint(w, &field),
         warnings,
         cloud: Cloud {
             count: n,
@@ -565,6 +752,7 @@ fn hint(v: &Verdict, field: &Field) -> String {
     let place = format!("near x {x:.1}, y {y:.1}, z {z:.1}");
     let fix = match v.mode {
         Mode::Tension => "Rotating the part so the load runs along the layers helps most. Tilted layers help in part; run the optimizer to see how much.",
+        Mode::Lines => "Neighboring lines pull apart. Run the optimizer to turn the lines along the load, or add walls.",
         Mode::Shear => "Turn the part so layers are not parallel to the shear direction, or add walls. Curved layers can help; run the optimizer to check.",
         Mode::InPlane if field.spec.mode == FieldMode::Planar => "Layer direction is not the limit here. Add walls or infill, thicken the part there, or use a stronger filament.",
         Mode::InPlane => "The layers already carry load along their strong direction. Add walls or infill, or thicken the part there.",
@@ -579,6 +767,7 @@ fn hint(v: &Verdict, field: &Field) -> String {
         Mode::Tension => "layers pull apart",
         Mode::Shear => "layers slide",
         Mode::InPlane => "material yields",
+        Mode::Lines => "lines in a layer separate",
     };
     let part = if v.region == Region::Infill { "inside the infill, " } else { "" };
     format!("{state}: {part}{what} {place}. {fix}")

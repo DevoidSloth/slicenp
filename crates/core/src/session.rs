@@ -2,6 +2,7 @@
 //! See docs/architecture.md for the method table.
 
 use crate::gcode::{self, Cmd, Output};
+use crate::lines::LineZone;
 use crate::geom::*;
 use crate::mesh::{self, cross, dot, normalize, sub, Mesh, V3};
 use crate::plan::{self, Change, Job, Object, Progress, Role};
@@ -44,6 +45,9 @@ struct Item {
     settings: Raw,
     /// Volumes are relative to the object's plate position, z from the bed.
     mods: Vec<Modifier>,
+    /// Line plan, relative to the plate position like `mods`. It belongs to the part as
+    /// it lies, so turning or scaling the object drops it.
+    lines: Vec<LineZone>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -156,7 +160,15 @@ fn moved(m: &Modifier, d: [f64; 2]) -> Modifier {
     m
 }
 
+fn find(st: &mut State, id: u32) -> Result<&mut Item> {
+    st.items.iter_mut().find(|i| i.id == id).ok_or_else(|| bad(format!("There is no object {id}.")))
+}
+
 impl Item {
+    /// Takes a line plan in plate coordinates.
+    fn set_lines(&mut self, l: &[LineZone]) {
+        self.lines = l.iter().map(|z| z.moved(self.t.translate.map(|x| -x))).collect();
+    }
     fn world(&self) -> Mesh {
         let r = rotation(&self.t.rotate);
         let s = self.t.scale;
@@ -167,7 +179,7 @@ impl Item {
         w
     }
     fn json(&self) -> Value {
-        json!({"id": self.id, "name": self.name, "slot": self.slot, "info": self.world().info(), "transform": self.t, "settings": self.settings, "modifiers": self.mods})
+        json!({"id": self.id, "name": self.name, "slot": self.slot, "info": self.world().info(), "transform": self.t, "settings": self.settings, "modifiers": self.mods, "lines": self.lines})
     }
 }
 
@@ -241,7 +253,7 @@ impl Session {
             printer,
             process,
             filaments,
-            objects: st.items.iter().map(|i| Object { name: i.name.clone(), mesh: i.world(), slot: i.slot, settings: i.settings.clone(), mods: i.mods.iter().map(|m| moved(m, i.t.translate)).collect() }).collect(),
+            objects: st.items.iter().map(|i| Object { name: i.name.clone(), mesh: i.world(), slot: i.slot, settings: i.settings.clone(), mods: i.mods.iter().map(|m| moved(m, i.t.translate)).collect(), lines: i.lines.iter().map(|z| z.moved(i.t.translate)).collect() }).collect(),
             changes: st.changes.clone(),
         })
     }
@@ -370,7 +382,7 @@ impl Session {
                     mesh: Arc::new(m),
                     t: Transform { translate: [c[0] + o[0] - mid.x, c[1] + o[1] - mid.y], ..Default::default() },
                     settings: Raw::new(),
-                    mods: vec![],
+                    mods: vec![], lines: vec![],
                 });
                 st.next += 1;
             }
@@ -403,16 +415,21 @@ impl Session {
         let mut job = self.job(&st)?;
         let auto = if job.process.settings.np_auto_strength {
             let case = st.case.clone().ok_or_else(|| bad("\"Optimize for strength\" needs to know the loads. Set them in the strength view, or turn the setting off."))?;
-            Some((self.subject(&json!({"object": case.object}))?, case))
+            let id = case.object.as_ref().and_then(Value::as_u64);
+            let at = id.map_or(Some(0), |id| st.items.iter().position(|i| i.id as u64 == id));
+            Some((self.subject(&json!({"object": case.object}))?, case, at))
         } else {
             None
         };
         let (job, out) = self.run(|pr| {
             let mut note = None;
-            if let Some(((mesh, sub), case)) = &auto {
+            if let Some(((mesh, sub), case, at)) = &auto {
                 let ctl = strength::Control::new(pr.cancel, pr.report);
                 let r = strength::optimize(setup(mesh, sub), &strength::OptimizeParams { case: case.clone(), ..Default::default() }, &ctl)?;
                 r.best.apply(&mut job.process.settings);
+                if let (Some(l), Some(k)) = (r.best.lines, *at) {
+                    job.objects[k].lines = l;
+                }
                 note = Some(format!("Strength optimizer: predicted safety factor {:.2}, up from {:.2}.", r.best.safety_factor, r.baseline.safety_factor));
             }
             let p = plan::plan(&job, pr)?;
@@ -531,6 +548,8 @@ impl Session {
         };
         let it = it.ok_or_else(|| bad("Add a model first."))?;
         let mut job = self.job(&st)?;
+        let k = st.items.iter().position(|x| x.id == it.id).unwrap_or(0);
+        job.objects = vec![job.objects.swap_remove(k)];
         let f = job.filaments[it.slot as usize - 1].clone();
         job.filaments = vec![f];
         Ok((it.world(), job))
@@ -553,7 +572,15 @@ impl Session {
                         let mut ps = job.process.settings.clone();
                         r.best.apply(&mut ps);
                         let (old, new) = (job.process.settings.to_map(), ps.to_map());
+                        let id = opt::<u32>(p, "object")?;
                         self.edit(|st| {
+                            if let Some(l) = &r.best.lines {
+                                let i = match id {
+                                    Some(id) => find(st, id)?,
+                                    None => st.items.first_mut().ok_or_else(|| bad("Add a model first."))?,
+                                };
+                                i.set_lines(l);
+                            }
                             st.over.process.extend(new.into_iter().filter(|(k, v)| old.get(k) != Some(v)));
                             Ok(())
                         })?;
@@ -568,9 +595,6 @@ impl Session {
 
     pub fn call(&self, method: &str, p: Value) -> Result<Value> {
         let id = |p: &Value| arg::<u32>(p, "id");
-        fn find(st: &mut State, id: u32) -> Result<&mut Item> {
-            st.items.iter_mut().find(|i| i.id == id).ok_or_else(|| bad(format!("There is no object {id}.")))
-        }
         match method {
             "catalog.printers" => Ok(json!(self.catalog.printers())),
             "catalog.filaments" => Ok(json!(self.catalog.filaments(&arg::<String>(&p, "printer")?))),
@@ -625,7 +649,14 @@ impl Session {
                     if t.scale.iter().any(|s| !s.is_finite() || s.abs() < 1e-4) || t.rotate.iter().chain(&t.translate).any(|x| !x.is_finite()) {
                         return Err(bad("The transform is not valid."));
                     }
+                    if (i.t.rotate, i.t.scale) != (t.rotate, t.scale) {
+                        i.lines.clear();
+                    }
                     i.t = t;
+                }
+                if let Some(l) = opt::<Vec<LineZone>>(&p, "lines")? {
+                    l.iter().try_for_each(LineZone::check)?;
+                    i.lines = l;
                 }
                 if let Some(s) = opt::<Raw>(&p, "settings")? {
                     region::check(&s, true)?;
@@ -692,7 +723,7 @@ impl Session {
                         let o: V3 = std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0);
                         let mut m = part;
                         m.map(|v| sub(v, o));
-                        st.items.push(Item { id: st.next, name: format!("{} {label}", i.name), mesh: Arc::new(m), t: Transform { translate: [o[0], o[1]], ..Default::default() }, ..i.clone() });
+                        st.items.push(Item { id: st.next, name: format!("{} {label}", i.name), mesh: Arc::new(m), t: Transform { translate: [o[0], o[1]], ..Default::default() }, lines: vec![], ..i.clone() });
                         st.next += 1;
                     }
                     if keep == "both" {
@@ -731,6 +762,7 @@ impl Session {
                     }
                     None => best_down(&w),
                 };
+                i.lines.clear();
                 i.t.rotate = euler(&mul(&to_down(d), &rotation(&i.t.rotate)));
                 Ok(i.json())
             }),
@@ -797,7 +829,7 @@ impl Session {
             let (lo, hi) = m.bounds();
             let o: V3 = std::array::from_fn(|k| (lo[k] + hi[k]) / 2.0);
             m.map(|v| sub(v, o));
-            st.items.push(Item { id: st.next, name: q.name, slot: 1, mesh: Arc::new(m), t: Transform { translate: [c[0] + q.at[0] + o[0], c[1] + q.at[1] + o[1]], ..Default::default() }, settings: q.settings, mods: q.mods });
+            st.items.push(Item { id: st.next, name: q.name, slot: 1, mesh: Arc::new(m), t: Transform { translate: [c[0] + q.at[0] + o[0], c[1] + q.at[1] + o[1]], ..Default::default() }, settings: q.settings, mods: q.mods, lines: vec![] });
             st.next += 1;
         }
         let mut r = self.project(&st)?;
@@ -968,7 +1000,7 @@ impl Session {
             .iter()
             .map(|i| {
                 json!({"name": i.name, "slot": i.slot, "transform": i.t, "vertices": f32s(i.mesh.v.iter().flatten().copied()),
-                       "triangles": B64.encode(i.mesh.t.iter().flatten().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()), "paint": B64.encode(&i.mesh.paint), "settings": i.settings, "modifiers": i.mods})
+                       "triangles": B64.encode(i.mesh.t.iter().flatten().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()), "paint": B64.encode(&i.mesh.paint), "settings": i.settings, "modifiers": i.mods, "lines": i.lines})
             })
             .collect();
         let v = json!({"format": "slicenp-project", "version": 1, "printer": st.printer, "process": st.process, "filaments": st.filaments, "overrides": st.over, "changes": st.changes, "loads": st.case, "items": items, "presets": used});
@@ -995,7 +1027,9 @@ impl Session {
             if m.paint.len() != m.t.len() || m.t.iter().flatten().any(|&k| k as usize >= m.v.len()) || m.v.iter().flatten().any(|c| !c.is_finite()) {
                 return Err(bad("The project file is damaged."));
             }
-            st.items.push(Item { id: st.next, name: arg(&i, "name")?, slot: arg(&i, "slot")?, mesh: Arc::new(m), t: arg(&i, "transform")?, settings: opt(&i, "settings")?.unwrap_or_default(), mods: opt(&i, "modifiers")?.unwrap_or_default() });
+            let lines: Vec<LineZone> = opt(&i, "lines")?.unwrap_or_default();
+            lines.iter().try_for_each(LineZone::check)?;
+            st.items.push(Item { id: st.next, name: arg(&i, "name")?, slot: arg(&i, "slot")?, mesh: Arc::new(m), t: arg(&i, "transform")?, settings: opt(&i, "settings")?.unwrap_or_default(), mods: opt(&i, "modifiers")?.unwrap_or_default(), lines });
             st.next += 1;
         }
         let r = self.project(&st)?;
@@ -1150,7 +1184,7 @@ fn best_down(m: &Mesh) -> V3 {
 }
 
 fn setup<'a>(mesh: &'a Mesh, job: &'a Job) -> strength::Setup<'a> {
-    strength::Setup { mesh, process: &job.process.settings, filament: &job.filaments[0].settings, printer: &job.printer.settings }
+    strength::Setup { mesh, process: &job.process.settings, filament: &job.filaments[0].settings, printer: &job.printer.settings, lines: &job.objects[0].lines }
 }
 
 #[cfg(test)]
@@ -1207,6 +1241,33 @@ mod tests {
         let s = Session::new(vec![]);
         s.call("model.load", json!({"name": "a.stl", "data": B64.encode(m.to_stl())})).unwrap();
         s
+    }
+    #[test]
+    fn line_plans_belong_to_the_part_as_it_lies() {
+        let s = with(&shapes::cuboid(60., 15., 4.));
+        s.call("project.set", json!({"overrides": {"process": {"sparse_infill_density": 100}}})).unwrap();
+        let q = json!({"fixtures": [{"face": "-x"}], "loads": [{"pick": {"face": "+x"}, "force": [0, 0, -30]}], "voxel": 1.0, "apply": true});
+        let r = s.call("strength.optimize", q).unwrap();
+        let lines = |s: &Session| s.call("project.get", json!({})).unwrap()["objects"][0]["lines"].clone();
+        let plan = lines(&s);
+        assert!(plan[0]["angles"].as_array().is_some_and(|a| a.len() > 1), "{r}");
+        assert!(r["gain"].as_f64().unwrap() > 0.03);
+        // The next analysis and the next slice use them.
+        let c = json!({"fixtures": [{"face": "-x"}], "loads": [{"pick": {"face": "+x"}, "force": [0, 0, -30]}], "voxel": 1.0});
+        let again = s.call("strength.analyze", c).unwrap()["safety_factor"].as_f64().unwrap();
+        assert!((again / r["best"]["safety_factor"].as_f64().unwrap() - 1.0).abs() < 0.02);
+        assert_eq!(s.call("slice.run", json!({})).unwrap()["can_export"], true);
+        let f = std::env::temp_dir().join(format!("slicenp-lines-{}.slicenp", std::process::id()));
+        s.call("project.save", json!({"path": f})).unwrap();
+        let t = Session::new(vec![]);
+        t.call("project.open", json!({"path": f})).unwrap();
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(lines(&t), plan);
+        t.call("model.update", json!({"id": 1, "transform": {"translate": [70, 70], "rotate": [0, 0, 0], "scale": [1, 1, 1]}})).unwrap();
+        assert_eq!(lines(&t), plan);
+        t.call("model.update", json!({"id": 1, "transform": {"translate": [70, 70], "rotate": [0, 0, 90], "scale": [1, 1, 1]}})).unwrap();
+        assert_eq!(lines(&t), json!([]));
+        assert!(t.call("model.update", json!({"id": 1, "lines": [{"z": [3, 1], "angles": [0]}]})).is_err());
     }
     #[test]
     fn edit_slice_and_export_round_trip() {

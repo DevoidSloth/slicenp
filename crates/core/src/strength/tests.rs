@@ -1,6 +1,6 @@
 use super::*;
 use crate::mesh::shapes;
-use material::traction;
+use material::{traction, BINS};
 
 fn quiet<R>(f: impl FnOnce(&Control) -> R) -> R {
     let stop = AtomicBool::new(false);
@@ -9,19 +9,19 @@ fn quiet<R>(f: impl FnOnce(&Control) -> R) -> R {
 /// Fully dense, isotropic unless changed by the test.
 fn solid() -> (Process, Filament, Printer) {
     let p = Process { sparse_infill_density: 100.0, np_base_height: 0.2, np_cap_height: 0.0, ..Default::default() };
-    let f = Filament { mech_e_xy: 2000.0, mech_e_z: 2000.0, mech_poisson: 0.3, mech_s_xy: 50.0, mech_s_z: 25.0, mech_s_shear: 20.0, ..Default::default() };
+    let f = Filament { mech_e_xy: 2000.0, mech_e_z: 2000.0, mech_poisson: 0.3, mech_s_xy: 50.0, mech_s_z: 25.0, mech_s_shear: 20.0, mech_line_strength: 100.0, mech_line_stiffness: 100.0, ..Default::default() };
     (p, f, Printer::default())
 }
 fn pull(fix: Face, at: Face, force: V3) -> LoadCase {
-    LoadCase { fixtures: vec![Pick::Face(fix)], loads: vec![Load { pick: Pick::Face(at), force }], ..Default::default() }
+    LoadCase { fixtures: vec![Pick::Face(fix)], loads: vec![Load { pick: Pick::Face(at), force, case: 0 }], ..Default::default() }
 }
 fn solve(mesh: &Mesh, (p, f, r): &(Process, Filament, Printer), case: &LoadCase, field: &Field, target: f64) -> (Voxels, Solution, V3) {
-    let m = Model::new(Setup { mesh, process: p, filament: f, printer: r }, case, target).unwrap();
+    let m = Model::new(Setup { mesh, process: p, filament: f, printer: r, lines: &[] }, case, target).unwrap();
     let s = quiet(|c| m.solve(field, &Layout::new(p, r), None, c)).unwrap();
     assert!(s.converged);
     let mut tip = [0.0; 3];
-    let ends: Vec<usize> = (0..m.vox.force.len() / 3).filter(|&v| m.vox.force[v * 3..v * 3 + 3].iter().any(|f| *f != 0.0)).collect();
-    ends.iter().for_each(|&v| (0..3).for_each(|k| tip[k] += s.u[v * 3 + k] / ends.len() as f64));
+    let ends: Vec<usize> = (0..m.vox.force[0].len() / 3).filter(|&v| m.vox.force[0][v * 3..v * 3 + 3].iter().any(|f| *f != 0.0)).collect();
+    ends.iter().for_each(|&v| (0..3).for_each(|k| tip[k] += s.u[0][v * 3 + k] / ends.len() as f64));
     (m.vox, s, tip)
 }
 fn close(a: f64, b: f64, tol: f64) {
@@ -90,13 +90,13 @@ fn uniaxial_bar() {
     let (_, r, tip) = solve(&m, &s, &pull(Face::NegX, Face::PosX, [1000.0, 0.0, 0.0]), &Field::planar(), 8000.0);
     close(tip[0], 10.0 * 60.0 / 2000.0, 1e-4);
     close(r.von_mises, 10.0, 1e-4);
-    close(r.verdict.safety(), 5.0, 1e-4);
+    close(r.verdict().safety(), 5.0, 1e-4);
     // Across layers the bond governs.
     let m = shapes::cuboid(10.0, 10.0, 60.0);
     let (_, r, tip) = solve(&m, &s, &pull(Face::NegZ, Face::PosZ, [0.0, 0.0, 1000.0]), &Field::planar(), 8000.0);
     close(tip[2], 0.3, 1e-4);
-    close(r.verdict.safety(), 2.5, 1e-4);
-    assert_eq!(r.verdict.mode, Mode::Tension);
+    close(r.verdict().safety(), 2.5, 1e-4);
+    assert_eq!(r.verdict().mode, Mode::Tension);
 }
 
 #[test]
@@ -173,7 +173,7 @@ fn tilted_layers_match_off_axis_theory() {
         close(tip[2], 10.0 * 60.0 / off_axis_modulus(&phase, a), 0.03);
         let (sn, cs) = a.to_radians().sin_cos();
         let u = (10.0 * cs * cs / 25.0).hypot(10.0 * sn * cs / 20.0).max(10.0 / 50.0);
-        close(r.verdict.utilization, u, 0.05);
+        close(r.verdict().utilization, u, 0.05);
     }
 }
 
@@ -192,7 +192,7 @@ fn shells_and_infill_share_the_load() {
     let ea = 2000.0 * (400.0 - core) + ei * core;
     let (v, r, _) = solve(&m, &s, &pull(Face::NegX, Face::PosX, [2000.0, 0.0, 0.0]), &Field::planar(), 20000.0);
     let mean = |i: u32| {
-        let at: Vec<f64> = (0..v.node_coord.len()).filter(|&k| v.node_coord[k][0] == i).map(|k| r.u[k * 3]).collect();
+        let at: Vec<f64> = (0..v.node_coord.len()).filter(|&k| v.node_coord[k][0] == i).map(|k| r.u[0][k * 3]).collect();
         at.iter().sum::<f64>() / at.len() as f64
     };
     let third = v.cols.n[0] as u32 / 3;
@@ -205,7 +205,7 @@ fn shells_and_infill_share_the_load() {
 fn bad_input_is_reported() {
     let m = shapes::cuboid(10.0, 10.0, 10.0);
     let (p, f, r) = solid();
-    let setup = Setup { mesh: &m, process: &p, filament: &f, printer: &r };
+    let setup = Setup { mesh: &m, process: &p, filament: &f, printer: &r, lines: &[] };
     let run = |c: &LoadCase| quiet(|k| analyze(setup, c, k)).map(|_| ()).unwrap_err().to_string();
     assert!(run(&LoadCase::default()).contains("fixture"));
     let mut c = pull(Face::NegZ, Face::PosZ, [0.0, 0.0, 1.0]);
@@ -259,7 +259,7 @@ fn sweep_reports_reachable_angles() {
     let (p, f, r) = solid();
     let case = LoadCase { voxel: Some(1.0), ..pull(Face::NegZ, Face::PosZ, [0.0, 0.0, 500.0]) };
     let params = SweepParams { case, angles: Some(vec![0.0, 10.0, 45.0]), azimuths: Some(vec![0.0, 90.0]) };
-    let s = quiet(|c| sweep(Setup { mesh: &m, process: &p, filament: &f, printer: &r }, &params, c)).unwrap();
+    let s = quiet(|c| sweep(Setup { mesh: &m, process: &p, filament: &f, printer: &r, lines: &[] }, &params, c)).unwrap();
     assert_eq!(s.rows.iter().filter(|r| r.mode == FieldMode::Planar).count(), 1);
     let steep = s.rows.iter().find(|r| r.mode == FieldMode::Tilt && r.angle == 45.0).unwrap();
     assert!(!steep.printable && steep.limited_angle < 31.0, "{steep:?}");
@@ -273,7 +273,7 @@ fn optimizer_gains_from_tilt_and_never_regresses() {
     let m = shapes::cuboid(10.0, 10.0, 40.0);
     let (p, mut f, r) = solid();
     f.mech_s_shear = 40.0;
-    let setup = Setup { mesh: &m, process: &p, filament: &f, printer: &r };
+    let setup = Setup { mesh: &m, process: &p, filament: &f, printer: &r, lines: &[] };
     let case = LoadCase { voxel: Some(1.25), ..pull(Face::NegZ, Face::PosZ, [0.0, 0.0, 500.0]) };
     let o = quiet(|c| optimize(setup, &OptimizeParams { case: case.clone(), ..Default::default() }, c)).unwrap();
     println!("{}", serde_json::to_string_pretty(&o).unwrap());
@@ -308,7 +308,7 @@ fn timing() {
     let f = crate::materials::by_kind("PLA").filament();
     let mut plate = shapes::cuboid(120.0, 80.0, 3.0);
     plate.place([110.0, 110.0]);
-    let bend = |fix: Pick, at: Pick, force: V3| LoadCase { fixtures: vec![fix], loads: vec![Load { pick: at, force }], ..Default::default() };
+    let bend = |fix: Pick, at: Pick, force: V3| LoadCase { fixtures: vec![fix], loads: vec![Load { pick: at, force, case: 0 }], ..Default::default() };
     let parts = [
         ("bracket", shapes::l_bracket(60.0, 50.0, 25.0, 8.0), bend(Pick::Face(Face::NegX), Pick::Face(Face::PosX), [0.0, 0.0, -60.0])),
         ("bracket on foot", shapes::l_bracket(60.0, 50.0, 25.0, 8.0), bend(Pick::Face(Face::NegZ), Pick::Face(Face::PosZ), [60.0, 0.0, 0.0])),
@@ -317,7 +317,7 @@ fn timing() {
         ("dome", shapes::dome(60.0, 10.0, 12.0), bend(Pick::Face(Face::NegZ), Pick::Sphere { center: [30.0, 30.0, 22.0], radius: 6.0 }, [100.0, 0.0, 0.0])),
     ];
     for (name, mesh, case) in &parts {
-        let s = Setup { mesh, process: &p, filament: &f, printer: &r };
+        let s = Setup { mesh, process: &p, filament: &f, printer: &r, lines: &[] };
         clock(&format!("{name} analyze"), &mut || {
             let a = quiet(|c| analyze(s, case, c)).unwrap();
             format!("SF {:.3} {:?} {:?} {} elements {} iterations, {} | {:?}", a.safety_factor, a.failure_mode, a.failure_region, a.elements, a.iterations, a.hint, a.warnings)
@@ -381,14 +381,14 @@ fn lever() -> (Mesh, LoadCase) {
         m.append(&strip(&hole, &rim, 8.0));
     }
     let eye = |c: [f64; 2]| Pick::Box { min: [c[0] - 4.3, c[1] - 4.3, 0.5], max: [c[0] + 4.3, c[1] + 4.3, 7.5] };
-    (m, LoadCase { fixtures: vec![eye(p)], loads: vec![Load { pick: eye(q), force: [0.0, -40.0, 0.0] }], ..Default::default() })
+    (m, LoadCase { fixtures: vec![eye(p)], loads: vec![Load { pick: eye(q), force: [0.0, -40.0, 0.0], case: 0 }], ..Default::default() })
 }
 
 #[test]
 fn optimizer_and_sweep_report_the_same_numbers_as_analyze() {
     let (mesh, case) = lever();
     let (p, f, r) = (Process::default(), crate::materials::by_kind("PLA").filament(), Printer::default());
-    let s = Setup { mesh: &mesh, process: &p, filament: &f, printer: &r };
+    let s = Setup { mesh: &mesh, process: &p, filament: &f, printer: &r, lines: &[] };
     let a = quiet(|c| analyze(s, &case, c)).unwrap();
     let w = quiet(|c| sweep(s, &SweepParams { case: case.clone(), angles: Some(vec![10.0]), azimuths: Some(vec![0.0]) }, c)).unwrap();
     let o = quiet(|c| optimize(s, &OptimizeParams { case: case.clone(), ..Default::default() }, c)).unwrap();
@@ -407,7 +407,7 @@ fn optimizer_and_sweep_report_the_same_numbers_as_analyze() {
 #[ignore = "prints how far the gain of a layer shape depends on the grid"]
 fn shape_gain_noise() {
     let (p, f, r) = (Process::default(), crate::materials::by_kind("PLA").filament(), Printer::default());
-    let on = |fix: Face, at: Face, force: V3| LoadCase { fixtures: vec![Pick::Face(fix)], loads: vec![Load { pick: Pick::Face(at), force }], ..Default::default() };
+    let on = |fix: Face, at: Face, force: V3| LoadCase { fixtures: vec![Pick::Face(fix)], loads: vec![Load { pick: Pick::Face(at), force, case: 0 }], ..Default::default() };
     let (arm, arm_case) = lever();
     let parts = [
         ("dome plate", shapes::dome(60.0, 5.0, 4.0), on(Face::NegX, Face::PosX, [0.0, 0.0, -60.0])),
@@ -416,7 +416,7 @@ fn shape_gain_noise() {
         ("column", shapes::cuboid(12.0, 12.0, 60.0), on(Face::NegZ, Face::PosZ, [30.0, 0.0, 300.0])),
     ];
     for (name, mesh, case) in &parts {
-        let s = Setup { mesh, process: &p, filament: &f, printer: &r };
+        let s = Setup { mesh, process: &p, filament: &f, printer: &r, lines: &[] };
         for angle in [0.14, 1.0, 2.0, 4.0, 8.0] {
             for azimuth in [0.0, 90.0, 180.0] {
                 let mut t = String::new();
@@ -426,8 +426,8 @@ fn shape_gain_noise() {
                     let l = Layout::new(&p, &r);
                     let flat = quiet(|c| model.solve(&Field::planar(), &l, None, c)).unwrap();
                     let field = build_field(&s, &FieldSpec { mode: FieldMode::Tilt, angle, azimuth, ..Default::default() });
-                    let v = quiet(|c| model.solve(&field, &l, Some(&flat.u), c)).unwrap().verdict.safety();
-                    t += &format!(" {:+6.2}%", (v / flat.verdict.safety() - 1.0) * 100.0);
+                    let v = quiet(|c| model.solve(&field, &l, Some(&flat.u), c)).unwrap().verdict().safety();
+                    t += &format!(" {:+6.2}%", (v / flat.verdict().safety() - 1.0) * 100.0);
                 }
                 println!("{name} {angle} at {azimuth}: {t}");
             }
@@ -441,11 +441,11 @@ fn a_negligible_curve_does_not_win() {
     let m = shapes::dome(60.0, 5.0, 4.0);
     let case = LoadCase {
         fixtures: vec![Pick::Face(Face::NegX)],
-        loads: vec![Load { pick: Pick::Face(Face::PosX), force: [0.0, 0.0, -60.0] }],
+        loads: vec![Load { pick: Pick::Face(Face::PosX), force: [0.0, 0.0, -60.0], case: 0 }],
         voxel: Some(1.0),
         ..Default::default()
     };
-    let o = quiet(|c| optimize(Setup { mesh: &m, process: &p, filament: &f, printer: &r }, &OptimizeParams { case, ..Default::default() }, c)).unwrap();
+    let o = quiet(|c| optimize(Setup { mesh: &m, process: &p, filament: &f, printer: &r, lines: &[] }, &OptimizeParams { case, ..Default::default() }, c)).unwrap();
     assert!(o.best.field.mode == FieldMode::Planar && o.gain > 0.05, "{:?} {}", o.best, o.gain);
     assert!(o.notes.iter().any(|n| n.contains("flat layers are recommended")), "{:?}", o.notes);
 }
@@ -458,7 +458,7 @@ fn honeycomb_on_tilted_layers_is_flagged() {
     for (pattern, angle, want) in [("honeycomb", 18.0, true), ("honeycomb", 5.0, false), ("cubic", 18.0, false)] {
         let mut p = Process { sparse_infill_pattern: pattern.into(), ..Default::default() };
         p.set_field(&FieldSpec { mode: FieldMode::Tilt, angle, ..p.field().unwrap() });
-        let a = quiet(|c| analyze(Setup { mesh: &m, process: &p, filament: &f, printer: &r }, &case, c)).unwrap();
+        let a = quiet(|c| analyze(Setup { mesh: &m, process: &p, filament: &f, printer: &r, lines: &[] }, &case, c)).unwrap();
         assert_eq!(a.warnings.iter().any(|w| w.starts_with("Honeycomb")), want, "{pattern} {angle}");
     }
 }
@@ -493,7 +493,7 @@ fn a_hole_is_held_by_its_wall_and_not_by_the_square_around_it() {
         c.fixtures = vec![Pick::Face(Face::NegX)];
         c.loads[0].pick = on;
         let v = voxel::Voxels::new(&m, &c, 9e4).unwrap();
-        close(v.force.chunks(3).map(|f| f[2]).sum(), -50.0, 1e-9);
+        close(v.force[0].chunks(3).map(|f| f[2]).sum(), -50.0, 1e-9);
     }
     let bad = LoadCase { fixtures: vec![Pick::Surface { triangle: 99999, curved: false }], ..pull(Face::NegX, Face::PosX, [1.0; 3]) };
     assert!(voxel::Voxels::new(&m, &bad, 9e4).err().unwrap().to_string().contains("no triangle"));
@@ -513,4 +513,227 @@ fn a_sloped_face_does_not_take_in_its_neighbours() {
         p[2] - (4.0 + p[0] * 0.4)
     });
     assert!(low.fold(f64::INFINITY, f64::min) > -2.0);
+}
+
+fn coupon(kind: &str) -> Phase {
+    Phase::solid(&crate::materials::MATERIALS.iter().find(|m| m.name == kind).unwrap().filament())
+}
+fn laid(angles: &[f64]) -> Plies {
+    let mut p = Plies::default();
+    angles.iter().for_each(|a| p.add(bin(*a), 1.0 / angles.len() as f64));
+    p
+}
+
+/// Jiang and Smith 2016, tab. 3: tensile strength of flat coupons without walls with
+/// lines at 0, +-45, 45 and 90 degrees to the pull.
+#[test]
+fn line_directions_match_measured_coupons() {
+    let measured = [("PLA", [60.0, 52.2, 49.6, 45.5]), ("ABS", [38.2, 34.7, 34.8, 32.4]), ("PETG", [46.1, 41.3, 41.9, 41.4]), ("PLA-CF", [68.4, 54.6, 50.7, 43.7]), ("ABS-CF", [50.9, 29.2, 30.1, 27.3]), ("PETG-CF", [68.3, 50.9, 45.2, 42.6])];
+    let z = [0.0, 0.0, 1.0];
+    for (name, m) in measured {
+        let p = coupon(name);
+        let at = |a: &[f64]| 1.0 / p.laid_utilization(&[p.s_xy, 0.0, 0.0, 0.0, 0.0, 0.0], z, &laid(a)).0;
+        let got = [at(&[0.0]), at(&[45.0, 135.0]), at(&[45.0]), at(&[90.0])];
+        println!("{name}: {got:.2?} measured {:.2?}", m.map(|x| x / m[0]));
+        for (g, m) in got.iter().zip(m.map(|x| x / m[0])) {
+            assert!((g / m - 1.0).abs() < 0.16, "{name}: {g} vs {m}");
+        }
+    }
+}
+
+#[test]
+fn directed_stiffness_is_consistent() {
+    let mut p = coupon("PLA-CF");
+    let z = [0.0, 0.0, 1.0];
+    let young = |c: &M6, k: usize| 1.0 / solve6(c, std::array::from_fn(|i| (i == k) as u8 as f64))[k];
+    let c = p.laid(&laid(&[0.0]), z);
+    close(young(&c, 0), p.e_xy, 1e-9);
+    close(young(&c, 1), p.e_xy * p.line_e, 1e-9);
+    close(young(&c, 2), p.e_z, 1e-9);
+    close(young(&p.laid(&laid(&[90.0]), z), 1), p.e_xy, 1e-9);
+    // Without a difference between directions, the undirected formula comes out.
+    let n = crate::mesh::normalize([0.3, -0.2, 1.0]);
+    p.line_e = 0.9989;
+    let (a, b) = (p.laid(&laid(&[30.0, 120.0]), n), p.stiffness(n));
+    (0..36).for_each(|i| assert!((a[i / 6][i % 6] - b[i / 6][i % 6]).abs() < 3e-3 * p.e_xy, "{i}: {} vs {}", a[i / 6][i % 6], b[i / 6][i % 6]));
+}
+
+/// Plate with a hole, Schiele et al. 2026: solid PLA, no walls, breaking loads in N.
+fn holed() -> (Mesh, LoadCase, Process) {
+    let c: Vec<[f64; 2]> = (0..=96).map(|i| (i as f64 * 3.75).to_radians()).map(|t| [2.5 * t.cos(), 2.5 * t.sin()]).collect();
+    let r: Vec<[f64; 2]> = c.iter().map(|p| { let k = (25.0 / p[0].abs().max(1e-9)).min(7.5 / p[1].abs().max(1e-9)); [p[0] * k, p[1] * k] }).collect();
+    let (mut c, mut r) = (c, r);
+    (c[96], r[96]) = (c[0], r[0]);
+    let p = Process { sparse_infill_density: 100.0, wall_loops: 0, layer_height: 0.2, ..Default::default() };
+    (strip(&c, &r, 3.0), LoadCase { voxel: Some(0.5), ..pull(Face::NegX, Face::PosX, [1500.0, 0.0, 0.0]) }, p)
+}
+#[test]
+fn plate_with_a_hole_breaks_in_the_measured_order() {
+    let (m, case, p) = holed();
+    let (f, r) = (crate::materials::by_kind("PLA").filament(), Printer::default());
+    let run = |angles: &[f64], outline: bool| {
+        let lines = [LineZone { z: [0.0, 9.0], angles: angles.to_vec(), outline, ..Default::default() }];
+        quiet(|c| analyze(Setup { mesh: &m, process: &p, filament: &f, printer: &r, lines: &lines }, &case, c)).unwrap()
+    };
+    let (a, b, c, d) = (run(&[0.0, 90.0], false), run(&[45.0, 135.0], false), run(&[0.0], false), run(&[], true));
+    let [a, b, c, d] = [a, b, c, d].map(|r| r.safety_factor * 1500.0);
+    println!("0/90 {a:.0} (1312), 45 {b:.0} (1351), along {c:.0} (1530), around the hole {d:.0} (1681)");
+    println!("relative to 0/90: {:.3} (1.030), {:.3} (1.166), {:.3} (1.281)", b / a, c / a, d / a);
+    assert!(c > a * 1.05 && c > b * 1.05 && d > a);
+}
+
+/// How much lines that follow the stress everywhere could add to the plans that
+/// `optimize` makes. The bound ignores gaps, seams and turns, so real lines gain less.
+#[test]
+#[ignore = "prints a study; see docs/infill-study.md"]
+fn curved_lines_bound() {
+    let on = |fix: Face, at: Face, force: V3| LoadCase { fixtures: vec![Pick::Face(fix)], loads: vec![Load { pick: Pick::Face(at), force, case: 0 }], ..Default::default() };
+    let (arm, arm_case) = lever();
+    let (plate, plate_case, _) = holed();
+    let arc = |r: f64| -> Vec<[f64; 2]> { (0..=60).map(|i| (i as f64 * 4.0 - 90.0f64).to_radians()).map(|t| [r * t.cos(), r * t.sin()]).collect() };
+    let hook = strip(&arc(15.0), &arc(27.0), 8.0);
+    let mut two = plate_case.clone();
+    two.loads.push(Load { force: [0.0, 300.0, 0.0], case: 1, ..two.loads[0].clone() });
+    let parts = [
+        ("plate with hole, 1 case", &plate, plate_case),
+        ("plate with hole, 2 cases", &plate, two),
+        ("lever", &arm, arm_case),
+        ("hook", &hook, on(Face::NegY, Face::PosY, [0.0, 60.0, 0.0])),
+        ("bracket", &shapes::l_bracket(60.0, 50.0, 25.0, 8.0), on(Face::NegX, Face::PosX, [0.0, 0.0, -60.0])),
+        ("flat bar", &shapes::cuboid(80.0, 20.0, 5.0), on(Face::NegX, Face::PosX, [2000.0, 0.0, 0.0])),
+    ];
+    println!("| Part | Material | Walls | Infill | Crossed | Planned | Everywhere ideal | Plan gain | Left for curves | Plan |");
+    let r = Printer::default();
+    let rows: Vec<String> = parts
+        .par_iter()
+        .flat_map_iter(|(name, mesh, case)| {
+            let r = &r;
+            ["PLA", "PETG-CF"].into_iter().flat_map(move |kind| {
+                [(0, 100.0), (2, 100.0), (3, 20.0)].into_iter().map(move |(walls, infill)| {
+                    let f = crate::materials::MATERIALS.iter().find(|m| m.name == kind).unwrap().filament();
+                    let p = Process { wall_loops: walls, sparse_infill_density: infill, ..Default::default() };
+                    let s = Setup { mesh, process: &p, filament: &f, printer: r, lines: &[] };
+                    let m = Model::new(s, &LoadCase { voxel: None, ..case.clone() }, 30e3).unwrap();
+                    let (l, flat) = (Layout::new(&p, r), Field::planar());
+                    let a = quiet(|c| m.solve(&flat, &l, None, c)).unwrap();
+                    let plan = search::best_lines(&m, &l, &flat, &a);
+                    let b = quiet(|c| m.solve_lines(&flat, &l, &plan, Some(&a.u), c)).unwrap();
+                    let up = [0.0, 0.0, 1.0];
+                    let ideal = b.stresses.with_plies(|_, e| {
+                        let worst_of = |k: u8| {
+                            let mut one = Plies::default();
+                            one.add(k, 1.0);
+                            b.stresses.0.iter().filter_map(|c| c.phase[e][0].as_ref().map(|s| worst(s, |s| c.law[0].laid_utilization(s, up, &one)).0)).fold(0.0, f64::max)
+                        };
+                        let k = (0..BINS as u8).min_by(|a, b| worst_of(*a).total_cmp(&worst_of(*b))).unwrap();
+                        let mut p = Plies::default();
+                        p.add(k, 1.0);
+                        p
+                    });
+                    let (x, y, z) = (a.verdict().safety(), b.verdict().safety(), ideal.safety(|_| up));
+                    format!("| {name} | {kind} | {walls} | {infill} | {x:.2} | {y:.2} | {z:.2} | {:+.0}% | {:+.0}% | {} |", (y / x - 1.0) * 100.0, (z / y - 1.0) * 100.0, plan.iter().map(|z| if z.outline { "outline".into() } else { format!("{:?}", z.angles) }).collect::<Vec<_>>().join("; "))
+                })
+            })
+        })
+        .collect();
+    rows.iter().for_each(|r| println!("{r}"));
+}
+
+#[test]
+fn separate_load_cases_do_not_cancel_out() {
+    let m = shapes::cuboid(40.0, 10.0, 10.0);
+    let (p, f, r) = solid();
+    let s = Setup { mesh: &m, process: &p, filament: &f, printer: &r, lines: &[] };
+    let load = |f: V3, case: u32| Load { pick: Pick::Face(Face::PosX), force: f, case };
+    let run = |loads: Vec<Load>| quiet(|c| analyze(s, &LoadCase { fixtures: vec![Pick::Face(Face::NegX)], loads, voxel: Some(1.25), ..Default::default() }, c)).unwrap();
+    let (up, down) = ([0.0, 0.0, 60.0], [0.0, 0.0, -90.0]);
+    let (a, b) = (run(vec![load(up, 0)]), run(vec![load(down, 0)]));
+    let both = run(vec![load(up, 1), load(down, 4)]);
+    let mixed = run(vec![load(up, 1), load(down, 1)]);
+    close(both.safety_factor, a.safety_factor.min(b.safety_factor), 1e-3);
+    assert_eq!((both.case, both.cases.len(), both.cases[0].case), (4, 2, 1));
+    close(both.cases[0].safety_factor, a.safety_factor, 1e-3);
+    assert!(mixed.safety_factor > both.safety_factor * 1.5 && mixed.cases.len() == 1);
+    let warned = |r: &StrengthReport| r.warnings.iter().any(|w| w.contains("cancel out"));
+    assert!(warned(&run(vec![load(up, 1), load([0.0, 0.0, -60.0], 1)])));
+    assert!(!warned(&both) && !warned(&mixed) && !warned(&a));
+    let e = quiet(|c| analyze(s, &LoadCase { fixtures: vec![Pick::Face(Face::NegX)], loads: vec![load(up, 0), load([0.0; 3], 2)], ..Default::default() }, c)).unwrap_err().to_string();
+    assert!(e.contains("Load case 2"), "{e}");
+}
+
+#[test]
+fn lines_turn_towards_the_load_and_still_cross() {
+    let m = shapes::cuboid(60.0, 16.0, 4.0);
+    let f = crate::materials::by_kind("PLA").filament();
+    let r = Printer::default();
+    let p = Process { sparse_infill_density: 100.0, ..Default::default() };
+    let plan = |loads: Vec<Load>| {
+        let s = Setup { mesh: &m, process: &p, filament: &f, printer: &r, lines: &[] };
+        let c = LoadCase { fixtures: vec![Pick::Face(Face::NegX)], loads, voxel: Some(1.0), ..Default::default() };
+        let model = Model::new(s, &c, FINE).unwrap();
+        let l = Layout::new(&p, &r);
+        let a = quiet(|c| model.solve(&Field::planar(), &l, None, c)).unwrap();
+        let z = search::best_lines(&model, &l, &Field::planar(), &a);
+        let b = quiet(|c| model.solve_lines(&Field::planar(), &l, &z, None, c)).unwrap();
+        println!("{z:?} {} -> {}", a.verdict().safety(), b.verdict().safety());
+        (z, b.verdict().safety() / a.verdict().safety())
+    };
+    let bend = Load { pick: Pick::Face(Face::PosX), force: [0.0, 0.0, -30.0], case: 0 };
+    let (z, gain) = plan(vec![bend.clone()]);
+    let off = |a: f64| a.min(180.0 - a);
+    assert!(gain > 1.03 && !z.is_empty() && z.iter().all(|z| off(z.angles[0]) <= 15.0), "{gain} {z:?}");
+    // Every plan keeps lines that cross.
+    assert!(z.iter().all(|z| z.angles.iter().any(|a| off((a - z.angles[0]).abs()) >= 30.0)));
+}
+
+/// Whether layers should change their shape on the way up: the best single tilt for the
+/// whole part against the best tilt for each fifth of its height. The second is a bound,
+/// because real layers would have to blend from one shape into the next.
+#[test]
+#[ignore = "prints a study; see docs/infill-study.md"]
+fn changing_shape_with_height_bound() {
+    let on = |fix: Face, at: Face, force: V3| LoadCase { fixtures: vec![Pick::Face(fix)], loads: vec![Load { pick: Pick::Face(at), force, case: 0 }], ..Default::default() };
+    let (arm, arm_case) = lever();
+    let mut post = shapes::cuboid(12.0, 12.0, 60.0);
+    let mut foot = shapes::cuboid(40.0, 40.0, 6.0);
+    foot.map(|p| [p[0], p[1], p[2] - 5.9]);
+    post.append(&foot);
+    let parts = [
+        ("column, bent", shapes::cuboid(12.0, 12.0, 60.0), on(Face::NegZ, Face::PosZ, [30.0, 0.0, 0.0])),
+        ("column, pulled", shapes::cuboid(12.0, 12.0, 60.0), on(Face::NegZ, Face::PosZ, [0.0, 0.0, 600.0])),
+        ("post on a foot, bent", post, on(Face::NegZ, Face::PosZ, [30.0, 0.0, 0.0])),
+        ("lever", arm, arm_case),
+        ("bracket", shapes::l_bracket(60.0, 50.0, 25.0, 8.0), on(Face::NegX, Face::PosX, [0.0, 0.0, -60.0])),
+        ("dome plate", shapes::dome(60.0, 5.0, 4.0), on(Face::NegX, Face::PosX, [0.0, 0.0, -60.0])),
+    ];
+    let (f, r, p) = (crate::materials::by_kind("PLA").filament(), Printer::default(), Process::default());
+    println!("| Part | Flat | One tilt | A tilt per fifth | One tilt gains | Changing adds |");
+    for (name, mesh, case) in &parts {
+        let s = Setup { mesh, process: &p, filament: &f, printer: &r, lines: &[] };
+        let m = Model::new(s, case, 30e3).unwrap();
+        let a = quiet(|c| m.solve(&Field::planar(), &Layout::new(&p, &r), None, c)).unwrap();
+        let (lo, hi) = mesh.bounds();
+        let tilts: Vec<V3> = [0.0f64, 5.0, 10.0, 15.0, 20.0]
+            .iter()
+            .flat_map(|a| (0..8).map(move |k| (a.to_radians(), (k as f64 * 45.0).to_radians())))
+            .map(|(a, z)| [-a.sin() * z.cos(), -a.sin() * z.sin(), a.cos()])
+            .collect();
+        let flat = a.verdict().safety();
+        let one = tilts.iter().map(|n| a.stresses.safety(|_| *n)).fold(0.0, f64::max);
+        let band = |z: f64| (((z - lo[2]) / (hi[2] - lo[2]) * 5.0) as usize).min(4);
+        // Each fifth in turn takes the tilt that helps the whole most.
+        let mut pick = [[0.0, 0.0, 1.0]; 5];
+        for _ in 0..3 {
+            for b in 0..5 {
+                let score = |n: V3| {
+                    let mut q = pick;
+                    q[b] = n;
+                    a.stresses.safety(|p| q[band(p[2])])
+                };
+                pick[b] = tilts.iter().copied().max_by(|x, y| score(*x).total_cmp(&score(*y))).unwrap();
+            }
+        }
+        let each = a.stresses.safety(|p| pick[band(p[2])]).max(one);
+        println!("| {name} | {flat:.2} | {one:.2} | {each:.2} | {:+.0}% | {:+.0}% |", (one / flat - 1.0) * 100.0, (each / one - 1.0) * 100.0);
+    }
 }

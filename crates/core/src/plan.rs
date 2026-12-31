@@ -1,6 +1,7 @@
 //! Turns a job into ordered 2D toolpaths per layer.
 
 use crate::field::{Field, FieldMode, Layer};
+use crate::lines::LineZone;
 use crate::geom::*;
 use crate::infill::{self, Ctx, Lightning, Near};
 use crate::mesh::Mesh;
@@ -23,6 +24,8 @@ pub struct Object {
     pub settings: Raw,
     /// Later modifiers win where they overlap.
     pub mods: Vec<Modifier>,
+    /// Directions of solid lines, in plate coordinates.
+    pub lines: Vec<LineZone>,
 }
 
 /// From height `z` on, switch filament, pause, run G-code or change retraction.
@@ -419,7 +422,7 @@ pub fn plan(job: &Job, pr: &Progress) -> Result<Plan> {
 
     let styles = styles.finish();
     let lightning = styles.iter().find(|s| s.ps.sparse_infill_pattern == "lightning").map_or(vec![], |s| lightning_layers(&layers, &cover, &s.ps, &s.wd));
-    let cx = LayerCx { ps, wd: &wd, styles: &styles, field: &field, layers: &layers, cover: &cover, supports: &supports, lightning: &lightning, nozzle: mc.nozzle_diameter };
+    let cx = LayerCx { ps, wd: &wd, styles: &styles, field: &field, layers: &layers, cover: &cover, supports: &supports, lightning: &lightning, lines: job.objects.iter().map(|o| &o.lines[..]).collect(), nozzle: mc.nozzle_diameter };
     let done = std::sync::atomic::AtomicUsize::new(0);
     let units: Vec<Vec<Unit>> = (0..n)
         .into_par_iter()
@@ -676,6 +679,8 @@ struct LayerCx<'a> {
     cover: &'a [Region],
     supports: &'a [support::SupportLayer],
     lightning: &'a [Vec<Path>],
+    /// Line plans by object.
+    lines: Vec<&'a [LineZone]>,
     nozzle: f64,
 }
 
@@ -776,17 +781,18 @@ impl LayerCx<'_> {
         if spiral || ws.inner.is_empty() {
             return u;
         }
+        let zones = self.lines[cell.object as usize - 1];
         if let [(st, _)] = cell.fills[..] {
-            self.fills(i, n, shell, &ws.inner, st, &mut u);
+            self.fills(i, n, shell, &ws.inner, st, zones, &mut u);
         } else {
             for (st, r) in &cell.fills {
-                self.fills(i, n, shell, &intersect(&ws.inner, r), *st, &mut u);
+                self.fills(i, n, shell, &intersect(&ws.inner, r), *st, zones, &mut u);
             }
         }
         u
     }
 
-    fn fills(&self, i: usize, n: usize, shell: bool, inner: &Region, style: usize, u: &mut Unit) {
+    fn fills(&self, i: usize, n: usize, shell: bool, inner: &Region, style: usize, zones: &[LineZone], u: &mut Unit) {
         let Style { ps, wd } = &self.styles[style];
         let (f0, i0) = (u.fills.len(), u.ironing.len());
         let l = &self.layers[i];
@@ -860,6 +866,34 @@ impl LayerCx<'_> {
         let near = Near::default();
         let mut push = |role: Role, r: &Region, pat: &str, w: f64, a: f64, flow: f64| {
             for isl in islands(&clip(r, w)) {
+                // Bridges keep the direction that spans the gap.
+                let zone = if role == Role::Bridge || zones.is_empty() { None } else { crate::lines::find(zones, &BBox2::of(&isl), l.zeta - 0.5 * h) };
+                if zone.is_some_and(|z| z.outline) {
+                    // Like walls all the way in, so the middle is closed with lines of varying width.
+                    let spec = walls::WallSpec { count: usize::MAX, outer_w: w, inner_w: w, h, gaps: true, min_w: self.nozzle * 0.35 };
+                    let ws = walls::walls(&offset(&isl, w * 0.5), &spec);
+                    for lp in ws.loops {
+                        let mut e = Ex::new(role, lp.pts, w);
+                        if let Some(x) = lp.extra {
+                            e.w = x.iter().map(|x| w + x).collect();
+                            e.w.push(e.w[0]);
+                        }
+                        e.pts.push(e.pts[0]);
+                        e.flow = flow;
+                        u.fills.push(e);
+                    }
+                    for g in ws.gaps {
+                        let mut e = Ex::new(role, g.pts, 0.0);
+                        (e.w, e.flow) = (g.w, flow);
+                        u.fills.push(e);
+                    }
+                    continue;
+                }
+                let (pat, a) = match zone {
+                    Some(z) if pat == "monotonicline" => ("alignedline", z.angle(i)),
+                    Some(z) => ("alignedrectilinear", z.angle(i)),
+                    None => (pat, a),
+                };
                 for p in infill::fill(pat, &isl, &ctx(w, if role == Role::Bridge { ps.bridge_density / 100.0 } else { 1.0 }, a), &near) {
                     if path_len(&p, false) > w * 0.3 {
                         let mut e = Ex::new(role, p, w);

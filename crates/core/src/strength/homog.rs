@@ -136,7 +136,6 @@ impl<'a> Grid<'a> {
             nodes: &self.nodes,
             node_coord: &self.node_coord,
             fixed: &self.fixed,
-            force: &[],
             elements: &self.elements,
             mat: &self.mat,
             scale: &self.scale,

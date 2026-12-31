@@ -58,7 +58,7 @@ Lengths mm, angles degrees, forces N, stresses MPa. Slots are 1-based. Binary ar
 | `project.save` / `project.open` | `{path}` | saved project as JSON file |
 | `model.load` | `{path}` or `{name, data}` (base64) | `[Object]`; `Object = {id, name, slot, info: {triangles, size, min, max, volume_mm3, watertight, open_edges, nonmanifold_edges}, transform: {translate:[x,y], rotate:[rx,ry,rz], scale:[x,y,z]}}` |
 | `model.mesh` | `{id}` | `{positions: base64 f32 xyz per triangle corner, in plate coordinates, paint: base64 u8 per triangle}` |
-| `model.update` | `{id, name?, slot?, transform?, settings?: {}, modifiers?: [Modifier]}` | `Object` |
+| `model.update` | `{id, name?, slot?, transform?, settings?: {}, modifiers?: [Modifier], lines?: [LineZone]}` | `Object`. Turning, scaling or cutting clears `lines` |
 | `model.paint` | `{id, triangles: [int], slot}` (0 clears) | `Object` |
 | `model.cut` | `{id, z}` or `{id, point, normal}`, `keep?: both\|lower\|upper` | plate coordinates; `[Object]` with closed halves. Refused while the object has modifiers |
 | `model.duplicate` / `model.remove` | `{id}` | `[Object]` |
@@ -76,7 +76,7 @@ Lengths mm, angles degrees, forces N, stresses MPa. Slots are 1-based. Binary ar
 | `printer.send` | as above plus `{start?: bool}` | `{ok, name}` |
 | `strength.analyze` | `LoadCase` | `StrengthReport` |
 | `strength.sweep` | `LoadCase` + `{angles?: [..], azimuths?: [..]}` | `{rows: [{angle, azimuth, mode, safety_factor, printable, limited_angle}], best}` |
-| `strength.optimize` | `LoadCase` + `{apply?: bool}` | `{baseline, candidates: [...], best: {field, settings, safety_factor}, gain, orientations, notes}`. Reported numbers use the same grid and method as `strength.analyze`. A curved shape is recommended only if it is at least 2 degrees steep and 3% stronger than the best flat result |
+| `strength.optimize` | `LoadCase` + `{apply?: bool}` | `{baseline, candidates: [...], best: {field, settings, lines?, safety_factor}, gain, orientations, notes}`. Reported numbers use the same grid and method as `strength.analyze`. A curved shape is recommended only if it is at least 2 degrees steep and 3% stronger than the best flat result |
 | `progress` | | `{stage, fraction}` (safe to poll while another call runs) |
 | `cancel` | | stops the running slice or analysis |
 
@@ -95,13 +95,19 @@ Lengths mm, angles degrees, forces N, stresses MPa. Slots are 1-based. Binary ar
 `volume = {height: {from, to}} | {box: {min, max}} | {cylinder: {center, radius, height}} | {sphere: {center, radius}} | {facets: {triangles: [int]}}`.
 Coordinates are relative to the object's `translate`, z from the bed. Painting supports or seams means one modifier with `facets`.
 
-`LoadCase = {fixtures: [Pick], loads: [{pick: Pick, force: [fx, fy, fz]}], voxel?: mm, object?: id}`
+`LoadCase = {fixtures: [Pick], loads: [{pick: Pick, force: [fx, fy, fz], case?: int}], voxel?: mm, object?: id}`
+Loads with the same `case` (default 0) act together. Different numbers are separate situations, at most 12: the part has to
+survive each one, and the optimizer works on the worst.
+`LineZone = {z: [from, to], area?: [x0, y0, x1, y1], angles?: [deg, ..], outline?: bool}`
+says how solid lines run between two heights: one angle per layer, repeated upwards, or along the outline. Areas no zone
+covers keep the print settings. In an `Object`, `area` is relative to `translate`; in optimizer results it is in plate coordinates.
 `Pick = {face: "+x"|"-x"|"+y"|"-y"|"+z"|"-z"} | {box: {min: [..], max: [..]}} | {sphere: {center: [..], radius}} | {surface: {triangle: n, curved?: bool}}`
 selects surface voxels, in plate coordinates. `surface` is the mesh face that holds triangle `n` of `model.mesh`: the flat
 area around it, or with `curved` everything up to the next sharp edge. Use it for holes: a box also takes in the top and
 bottom around them. `model.faces` lists faces with ready-made picks.
 
-`StrengthReport = {safety_factor, failure_mode: "tension across layers"|"interlayer shear"|"in-plane",
+`StrengthReport = {safety_factor, failure_mode: "tension across layers"|"interlayer shear"|"in-plane"|"between lines",
+ case, cases: [{case, safety_factor, failure_mode, failure_region, critical_point, max_displacement}],
  failure_region: "shell"|"infill", critical_point: [x,y,z],
  max_displacement, max_von_mises, mass_g, voxel, elements, iterations, converged, hint, warnings: [str],
  cloud: {count, positions: b64 f32 xyz, utilization: b64 f32, displacement: b64 f32 xyz}}`

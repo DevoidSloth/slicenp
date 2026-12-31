@@ -9,6 +9,7 @@ pub mod gcode;
 pub mod geom;
 pub mod infill;
 pub mod materials;
+pub mod lines;
 pub mod mesh;
 pub mod native;
 pub mod plan;

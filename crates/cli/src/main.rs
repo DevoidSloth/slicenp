@@ -40,6 +40,10 @@ PICKS
   -z +z -x +x -y +y              a whole side of the part
   box:x0,y0,z0,x1,y1,z1          surface inside a box, plate coordinates
   sphere:x,y,z,r
+
+LOADS
+  Loads act together. End one with @<number> to put it in its own load case,
+  e.g. --load +x:0,0,-80@1 --load +x:0,50,0@2. The worst case counts.
 ";
 
 /// Shared with the desktop app.
@@ -308,12 +312,13 @@ fn run() -> Result<(), String> {
             let loads = a
                 .all("load")
                 .map(|l| {
+                    let (l, case) = l.rsplit_once('@').map_or(Ok((l, 0)), |(l, c)| c.parse::<u32>().map(|c| (l, c)).map_err(|_| format!("--load {l}@{c}: the load case after @ is a whole number")))?;
                     let (p, f) = l.rsplit_once(':').ok_or(format!("--load {l}: use <pick>:<fx,fy,fz>"))?;
                     let f = nums(f)?;
                     if f.len() != 3 {
                         return Err("A force needs three components.".to_string());
                     }
-                    Ok(json!({"pick": pick(p)?, "force": f}))
+                    Ok(json!({"pick": pick(p)?, "force": f, "case": case}))
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             let mut p = json!({"fixtures": fix, "loads": loads});
