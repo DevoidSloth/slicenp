@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { Lock, MousePointerClick, MoveDown, Trash2, TriangleAlert } from "lucide-react";
-import type { Face, Optimized, Vec3 } from "../api/types";
+import type { Face, LineZone, Optimized, Vec3 } from "../api/types";
 import { count, optionName, show, trim } from "../format";
-import { analyze, applyOptimized, editLoads, fieldValues, optimize, sweep, turnUp, useStore } from "../store";
+import { analyze, applyOptimized, clearLines, editLoads, fieldValues, linePlan, optimize, showLines, sweep, turnUp, useStore } from "../store";
 import { RAMP_CSS } from "../three/colors";
 import { IconButton, NumberInput, Segmented } from "./controls";
 import { SweepChart } from "./SweepChart";
@@ -37,6 +37,8 @@ function PickButton({ kind, children }: { kind: "fixture" | "load"; children: st
 
 function Loads() {
   const { fixtures, loads, activeLoad } = useStore();
+  const cases = [...new Set(loads.map((l) => l.case))].sort((a, b) => a - b);
+  const how = cases.length === 1 ? "together" : cases.length === loads.length ? "separate" : "mixed";
   const setForce = (id: number, force: Vec3) => editLoads({ loads: loads.map((l) => (l.id === id ? { ...l, force } : l)) });
   return (
     <>
@@ -66,7 +68,9 @@ function Loads() {
                 <MoveDown size={13} />
                 <button type="button" className="part" aria-expanded={l.id === activeLoad} onClick={() => editLoads({ activeLoad: l.id === activeLoad ? null : l.id })}>
                   <span>{l.label}</span>
-                  <small>{trim(size, 0)} N</small>
+                  <small>
+                    {trim(size, 0)} N{how === "mixed" ? `, case ${cases.indexOf(l.case) + 1}` : ""}
+                  </small>
                 </button>
                 <IconButton label={`Remove load: ${l.label}`} onClick={() => editLoads({ loads: loads.filter((x) => x.id !== l.id) })}>
                   <Trash2 size={13} />
@@ -85,6 +89,19 @@ function Loads() {
                       Total
                       <NumberInput label="Total force" value={+size.toFixed(1)} min={0} unit="N" step={10} onCommit={(v) => setForce(l.id, (size ? l.force.map((x) => +((x * v) / size).toFixed(2)) : [0, 0, -v]) as Vec3)} />
                     </label>
+                    {loads.length > 2 && (
+                      <label>
+                        Load case
+                        <select value={l.case} onChange={(e) => editLoads({ loads: loads.map((x) => (x.id === l.id ? { ...x, case: +e.target.value } : x)) })}>
+                          {cases.map((c, i) => (
+                            <option key={c} value={c}>
+                              Case {i + 1}
+                            </option>
+                          ))}
+                          {cases.length < loads.length && <option value={Math.max(...cases) + 1}>New case</option>}
+                        </select>
+                      </label>
+                    )}
                     <p className="hint">About {trim(size / 9.81, 1)} kg of weight. Drag the arrow head to turn the force; hold Shift to stay on an axis.</p>
                   </div>
                 )}
@@ -94,8 +111,63 @@ function Loads() {
         </ul>
         {!loads.length && <p className="hint">Where something pushes or pulls on the part.</p>}
         <PickButton kind="load">Add load</PickButton>
+        {loads.length > 1 && (
+          <>
+            <Segmented
+              label="When the loads act"
+              value={how}
+              options={[
+                { value: "together", label: "All at once" },
+                { value: "separate", label: "One at a time" },
+                ...(how === "mixed" ? [{ value: "mixed" as const, label: "Mixed" }] : []),
+              ]}
+              onChange={(v) => v !== "mixed" && editLoads({ loads: loads.map((l, i) => ({ ...l, case: v === "together" ? 1 : i + 1 })) })}
+            />
+            <p className="hint">{how === "together" ? "All loads push at the same moment, so opposite ones cancel out." : "The part must survive each load case on its own. The worst one sets the result."}</p>
+          </>
+        )}
       </section>
     </>
+  );
+}
+
+/** 45 and 45 and 45 and 135 reads as: 45°, every 4th layer 135°. */
+function describe(z: LineZone) {
+  if (z.outline || !z.angles?.length) return "along the outline";
+  const a = z.angles.map((x) => `${trim(((x % 180) + 180) % 180, 1)}°`);
+  const main = a.filter((x) => x === a[0]).length;
+  const rest = [...new Set(a.slice(1).filter((x) => x !== a[0]))];
+  if (!rest.length) return a[0];
+  return main === a.length - 1 && a.length > 2 ? `${a[0]}, every ${a.length}th layer ${rest[0]}` : [a[0], ...rest].join(" and ");
+}
+
+/** The line plan of the part, or the one the optimizer suggests, with a look at each height. */
+function Lines() {
+  const s = useStore();
+  const plan = linePlan(s);
+  if (!plan?.lines.length) return null;
+  return (
+    <section>
+      <h3>{plan.suggested ? "Suggested line directions" : "Line directions"}</h3>
+      <ul className="picks">
+        {plan.lines.map((z, i) => (
+          <li key={i} data-open={s.lineZone === i ? "" : undefined}>
+            <button type="button" className="part" aria-pressed={s.lineZone === i} onClick={() => void showLines(s.lineZone === i ? null : i)}>
+              <span>{describe(z)}</span>
+              <small>
+                {trim(z.z[0], 1)} to {trim(z.z[1], 1)} mm
+              </small>
+            </button>
+          </li>
+        ))}
+      </ul>
+      <p className="hint">Pick a height to see its lines on the part. Angles count from the X axis. Other solid areas keep the pattern from the print settings.</p>
+      {!plan.suggested && (
+        <button type="button" className="button" onClick={() => void clearLines(plan.id)}>
+          Remove line directions
+        </button>
+      )}
+    </section>
   );
 }
 
@@ -112,6 +184,29 @@ function Report({ onLook }: { onLook: (p: Vec3) => void }) {
         {trim(r.safety_factor, 2)}
       </p>
       <p className="verdict">{text}</p>
+      {r.cases.length > 1 && (
+        <table className="mini">
+          <thead>
+            <tr>
+              <th>Load case</th>
+              <th>Factor</th>
+              <th>Fails by</th>
+            </tr>
+          </thead>
+          <tbody>
+            {r.cases.map((c, i) => (
+              <tr key={c.case} data-main={c.case === r.case ? "" : undefined}>
+                <td>
+                  {i + 1}
+                  {c.case === r.case ? ", worst" : ""}
+                </td>
+                <td>{trim(c.safety_factor, 2)}</td>
+                <td>{optionName(c.failure_mode)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
       <dl className="facts">
         <dt>Fails by</dt>
         <dd>{optionName(r.failure_mode)}</dd>
@@ -249,6 +344,7 @@ function Orientations({ o }: { o: Optimized }) {
 
 function OptimizeResult({ o }: { o: Optimized }) {
   const { applied, defs, before: start } = useStore();
+  const linesBefore = o.baseline.lines.length > 0;
   const before = o.baseline.safety_factor;
   const after = o.best.safety_factor;
   const max = Math.max(before, after, 1);
@@ -287,6 +383,13 @@ function OptimizeResult({ o }: { o: Optimized }) {
                   <td>{show(d, values[d.key])}</td>
                 </tr>
               ))}
+              {o.best.lines && (
+                <tr>
+                  <td>Line directions</td>
+                  <td>{linesBefore ? "Own plan" : "As set"}</td>
+                  <td>{o.best.lines.length ? "Along the load" : "As set"}</td>
+                </tr>
+              )}
             </tbody>
           </table>
           <button type="button" className="button strong" disabled={applied} onClick={() => void applyOptimized()}>
@@ -373,12 +476,13 @@ export function StrengthPanel({ onLook }: { onLook: (p: Vec3) => void }) {
         <SweepSection />
         <section>
           <h3>Optimize</h3>
-          <p className="hint">Searches layer shapes, walls and infill for the strongest result the toolhead can reach.</p>
+          <p className="hint">Turns the lines along your loads and searches layer shapes, walls and infill for the strongest result the toolhead can reach.</p>
           <button type="button" className="button" disabled={!!missing} onClick={() => void optimize()}>
             {optimized ? "Search again" : "Find stronger settings"}
           </button>
           {optimized && <OptimizeResult o={optimized} />}
         </section>
+        <Lines />
       </fieldset>
     </aside>
   );

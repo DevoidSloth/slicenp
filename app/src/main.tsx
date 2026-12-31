@@ -1,6 +1,6 @@
 import { Component, StrictMode, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import "@fontsource-variable/archivo/standard.css";
+import "@fontsource-variable/inter/index.css";
 import "./styles.css";
 import { App } from "./App";
 

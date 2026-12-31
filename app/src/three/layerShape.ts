@@ -157,9 +157,9 @@ uniform sampler2D uGrid; uniform vec4 uBox; uniform float uStep; uniform float u
   float zeta = (vAt.z - (curved ? g : 0.0)) / uStep + uPhase;
   float w = fwidth(zeta);
   float d = abs(fract(zeta - 0.5) - 0.5);
-  float line = (1.0 - smoothstep(w * 0.7, w * 1.6, d)) * (1.0 - smoothstep(0.4, 0.9, w));
+  float line = (1.0 - smoothstep(w * 0.45, w * 1.35, d)) * (1.0 - smoothstep(0.4, 0.9, w));
   float dark = step(0.18, dot(diffuseColor.rgb, vec3(0.2126, 0.7152, 0.0722)));
-  diffuseColor.rgb = mix(diffuseColor.rgb, mix(diffuseColor.rgb * 1.0 + 0.16, diffuseColor.rgb * 0.38, dark), line * uLines);
+  diffuseColor.rgb = mix(diffuseColor.rgb, mix(diffuseColor.rgb * 1.0 + 0.16, diffuseColor.rgb * 0.62, dark), line * uLines);
 }`,
       );
   };

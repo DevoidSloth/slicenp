@@ -6,7 +6,7 @@ import { ChangeEditor } from "./ColorsPanel";
 import { Popover } from "./controls";
 import { railLine } from "./shapes";
 
-const W = 26;
+const W = 14;
 
 /** Height of the print, drawn as a section through its layers. Holds the layer range and the changes. */
 export function LayerRail({ onHover }: { onHover: (z: number | null) => void }) {
@@ -89,7 +89,8 @@ export function LayerRail({ onHover }: { onHover: (z: number | null) => void }) 
   }
   const spacing = Math.max(7, h / Math.max(1, top / lh));
   const lines: number[] = [];
-  for (let v = h; v > -8; v -= spacing) lines.push(v);
+  // Straight lines say nothing; only a curved shape is worth drawing.
+  if (mode !== "planar" && mode !== "top_surface") for (let v = h; v > -8; v -= spacing * 1.6) lines.push(v);
   const [zLo, zHi] = showing ? [layers[0] ? lz[layers[0] - 1] : 0, lz[layers[1]] ?? top] : [0, top];
   const near = over !== null && project.changes.some((c) => Math.abs(y(c.z) - y(over)) < 12);
 
@@ -109,19 +110,18 @@ export function LayerRail({ onHover }: { onHover: (z: number | null) => void }) 
       >
         <svg width={W} height={h} aria-hidden="true" onPointerDown={(e) => showing && setRange(1, layerAt(zAt(e.clientY)))}>
           <clipPath id="rail-clip">
-            <rect width={W} height={h} rx={3} />
+            <rect width={W} height={h} rx={7} />
           </clipPath>
           <g clipPath="url(#rail-clip)">
             {bands.map((b, i) => (
               <rect key={i} width={W} y={y(b.to)} height={Math.max(0, y(b.from) - y(b.to))} fill={slotColor(b.slot)} />
             ))}
             {lines.map((v) => (
-              <path key={v} d={railLine(mode, v, W, 13)} className="rail-line" />
+              <path key={v} d={railLine(mode, v, W, 8)} className="rail-line" />
             ))}
             <rect width={W} height={Math.max(0, y(zHi))} className="rail-off" />
             <rect width={W} y={y(zLo)} height={Math.max(0, h - y(zLo))} className="rail-off" />
           </g>
-          {showing && <path d={railLine(mode, y(zHi), W, 13)} className="rail-now" />}
         </svg>
         {showing &&
           ([1, 0] as const).map((w) => (

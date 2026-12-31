@@ -88,6 +88,16 @@ export interface Model {
   transform: Transform;
   settings: Values;
   modifiers: Modifier[];
+  /** Directions of the solid lines, relative to the object's place on the plate. */
+  lines: LineZone[];
+}
+export interface LineZone {
+  z: [number, number];
+  area?: [number, number, number, number];
+  /** Degrees from the x axis, one per layer, repeated upwards. */
+  angles?: number[];
+  /** Lines follow the outline instead. */
+  outline?: boolean;
 }
 export type Purpose = "settings" | "support_enforcer" | "support_blocker" | "seam_enforcer" | "seam_blocker";
 /** Relative to the object's place on the plate, z from the bed. A cylinder's center is its base. */
@@ -183,13 +193,17 @@ export type Face = "+x" | "-x" | "+y" | "-y" | "+z" | "-z";
 export type Pick3 = { face: Face } | { box: { min: Vec3; max: Vec3 } } | { sphere: { center: Vec3; radius: number } } | { surface: { triangle: number; curved: boolean } };
 export interface LoadCase {
   fixtures: Pick3[];
-  loads: { pick: Pick3; force: Vec3 }[];
+  /** Loads with the same case act together. */
+  loads: { pick: Pick3; force: Vec3; case: number }[];
   voxel?: number;
   object?: number;
 }
 export interface StrengthReport {
   safety_factor: number;
   failure_mode: string;
+  /** The load case the rest of the report is about: the one with the lowest safety factor. */
+  case: number;
+  cases: { case: number; safety_factor: number; failure_mode: string; critical_point: Vec3; max_displacement: number }[];
   critical_point: Vec3;
   max_displacement: number;
   max_von_mises: number;
@@ -222,6 +236,8 @@ export interface Candidate {
   label: string;
   field: Record<string, unknown>;
   settings: Values;
+  /** In plate coordinates. */
+  lines: LineZone[];
   safety_factor: number;
   mass_g: number;
   max_slope_deg: number;
@@ -229,7 +245,7 @@ export interface Candidate {
 export interface Optimized {
   baseline: Candidate;
   candidates: Candidate[];
-  best: { field: Record<string, unknown>; settings: Values; safety_factor: number };
+  best: { field: Record<string, unknown>; settings: Values; lines?: LineZone[]; safety_factor: number };
   gain: number;
   /** Safety factor with each side of the part facing up. */
   orientations: { up: Face; safety_factor: number }[];

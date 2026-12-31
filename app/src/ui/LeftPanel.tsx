@@ -158,7 +158,7 @@ function AutoStrength() {
         <label htmlFor="auto-strength">Optimize for strength</label>
         <Switch id="auto-strength" checked={on} onChange={(v) => (void setValues("process", 0, { np_auto_strength: v }), v && !known && setTab("strength"))} />
       </div>
-      <p className="hint">{on ? (known ? "Slicing will search for the shape that best carries your loads." : "Show where the part is held and loaded, then analyze it once.") : "Picks layer shape, walls and infill for loads you set."}</p>
+      <p className="hint">{on ? (known ? "Slicing will search for the shape that best carries your loads." : "Show where the part is held and loaded, then analyze it once.") : "Picks line directions, layer shape, walls and infill for loads you set."}</p>
       {on && !known && (
         <button type="button" className="button" onClick={() => setTab("strength")}>
           Set loads
@@ -169,13 +169,13 @@ function AutoStrength() {
 }
 
 export function SliceButton() {
-  const { busy, project, stale, summary, outside } = useStore();
+  const { busy, project, stale, summary, outside, tab } = useStore();
   const bad = project.objects.find((o) => outside[o.id]);
   const why = !project.objects.length ? "Add a model first." : bad ? `${bad.name} is ${outside[bad.id]}.` : "";
   return (
     <div className="slice-bar">
       <Tip text={why || undefined}>
-        <button type="button" className="slice" disabled={!!busy || !project.objects.length} onClick={() => void slice()}>
+        <button type="button" className="slice" data-quiet={(summary && !stale) || tab === "strength" ? "" : undefined} disabled={!!busy || !project.objects.length} onClick={() => void slice()}>
           {busy?.kind === "slice" ? "Slicing" : summary && !stale ? "Slice again" : "Slice plate"}
         </button>
       </Tip>

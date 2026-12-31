@@ -4,7 +4,7 @@ import { Euler, Matrix4, Vector3 } from "three";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import { bytes, encode } from "../api/b64";
 import type { Transport } from "../api/transport";
-import type { Defs, LoadCase, Model, PresetRef, PrinterRef, Progress, Project, RawPreview, StrengthReport, Summary, SweepRow, Transform, Values } from "../api/types";
+import type { Defs, LineZone, LoadCase, Model, PresetRef, PrinterRef, Progress, Project, RawPreview, StrengthReport, Summary, SweepRow, Transform, Values } from "../api/types";
 import raw from "./catalog.json";
 import { bracket, inside, knob, meshOf, type Part } from "./parts";
 import { generate, summarize } from "./toolpaths";
@@ -98,7 +98,7 @@ function measure(it: Item) {
 }
 function add(name: string, part: Part, local: Float32Array, translate: [number, number], slot = 1): Item {
   const it: Item = {
-    model: { id: nextId++, name, slot, info: null as never, transform: { translate, rotate: [0, 0, 0], scale: [1, 1, 1] }, settings: {}, modifiers: [] },
+    model: { id: nextId++, name, slot, info: null as never, transform: { translate, rotate: [0, 0, 0], scale: [1, 1, 1] }, settings: {}, modifiers: [], lines: [] },
     part,
     local,
     paint: new Uint8Array(local.length / 9),
@@ -166,6 +166,8 @@ function analyze(lc: LoadCase): StrengthReport {
   return {
     safety_factor: factor,
     failure_mode: "tension across layers",
+    case: lc.loads[0]?.case ?? 0,
+    cases: [...new Set(lc.loads.map((l) => l.case))].map((c, i) => ({ case: c, safety_factor: factor * (1 + i * 0.7), failure_mode: "tension across layers", critical_point: pos.slice(peak * 3, peak * 3 + 3) as [number, number, number], max_displacement: 0.42 * (totalForce(lc) / 120) })),
     critical_point: pos.slice(peak * 3, peak * 3 + 3) as [number, number, number],
     max_displacement: 0.42 * (totalForce(lc) / 120),
     max_von_mises: 26 / factor,
@@ -327,8 +329,9 @@ const methods: Record<string, (p: any) => unknown> = {
     need(lc);
     await work(["Baseline", "Tilt candidates", "Wave candidates", "Freeform search", "Wall and infill search"], 700);
     const base = safety(0, 0, totalForce(lc));
-    const c = (label: string, mode: string, angle: number, k: number, settings: Values = {}) => ({ label, mass_g: 21.8 * (1 + Object.keys(settings).length * 0.12), max_slope_deg: angle, field: { mode, angle, azimuth: 20, wave_amplitude: 0.6, wave_length: 12, poly: [], max_angle: 30 }, settings, safety_factor: base * k });
+    const c = (label: string, mode: string, angle: number, k: number, settings: Values = {}) => ({ label, mass_g: 21.8 * (1 + Object.keys(settings).length * 0.12), max_slope_deg: angle, field: { mode, angle, azimuth: 20, wave_amplitude: 0.6, wave_length: 12, poly: [], max_angle: 30 }, settings, lines: [] as LineZone[], safety_factor: base * k });
     const best = c("Tilt with 5 walls", "tilt", 12, 1.62, { wall_loops: 5, sparse_infill_density: 25 });
+    best.lines = [{ z: [0, 7], angles: [22.5, 22.5, 22.5, 112.5] }, { z: [7, 30], angles: [45, 135] }];
     return {
       baseline: c("Current settings", "planar", 0, 1),
       candidates: [c("Wave", "wave", 0, 1.03), c("Tilt", "tilt", 12, 1.05), c("Cone", "cone", 8, 1.01), c("5 walls", "planar", 0, 1.55, { wall_loops: 5 }), best],

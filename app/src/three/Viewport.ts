@@ -3,8 +3,8 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import { MeshBVH } from "three-mesh-bvh";
 import { f32 } from "../api/b64";
-import type { Model, Transform, Values, Vec3 } from "../api/types";
-import { addPick, editLoads, facetsOf, orient, paint, paintPurpose, PURPOSES, select, setTransform, cutPlane, useStore, type MeshData, type ModelId, type PaintKind } from "../store";
+import type { LineZone, Model, Transform, Values, Vec3 } from "../api/types";
+import { addPick, editLoads, facetsOf, linePlan, orient, paint, paintPurpose, PURPOSES, select, setTransform, cutPlane, useStore, type MeshData, type ModelId, type PaintKind } from "../store";
 import { Beads, type Range } from "./Beads";
 import { OVER, RAMP } from "./colors";
 import { contours, spaceContours, updateContours, wearContours, type Contours } from "./layerShape";
@@ -76,8 +76,8 @@ export class Viewport {
     this.orbit.minDistance = 4;
     this.orbit.addEventListener("change", () => this.draw());
 
-    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x6b7276, 1.5), this.camera);
-    const key = new THREE.DirectionalLight(0xffffff, 2);
+    this.scene.add(new THREE.HemisphereLight(0xffffff, 0xb4bcc6, 1.9), this.camera);
+    const key = new THREE.DirectionalLight(0xffffff, 1.6);
     key.position.set(-60, 90, 60);
     this.camera.add(key);
     this.gizmo = new TransformControls(this.camera, this.renderer.domElement);
@@ -91,7 +91,7 @@ export class Viewport {
         this.pivotStart.copy(this.pivot.matrix);
       } else this.commit();
     });
-    this.nozzle = new THREE.Mesh(new THREE.ConeGeometry(2.4, 6, 32).rotateX(-Math.PI / 2).translate(0, 0, 3), new THREE.MeshStandardMaterial({ color: 0xd9a83c, metalness: 0, roughness: 0.45 }));
+    this.nozzle = new THREE.Mesh(new THREE.ConeGeometry(2.4, 6, 32).rotateX(-Math.PI / 2).translate(0, 0, 3), new THREE.MeshStandardMaterial({ color: 0x2a3039, metalness: 0, roughness: 0.45 }));
     this.nozzle.visible = this.highlight.visible = this.brush.visible = this.cut.visible = false;
     this.brackets.frustumCulled = false;
     this.scene.add(this.bed, this.partGroup, this.brackets, this.pivot, this.gizmo.getHelper(), this.nozzle, this.marks, this.mods, this.arrows, this.highlight, this.brush, this.cut);
@@ -149,9 +149,9 @@ export class Viewport {
     const css = getComputedStyle(document.documentElement);
     const c = (n: string) => new THREE.Color(css.getPropertyValue(n).trim() || "#888");
     this.scene.background = c("--chamber");
-    this.brackets.material.color = c("--ink");
+    this.brackets.material.color = c("--accent");
     this.highlight.material.color = c("--ink");
-    this.cut.material.color = c("--brass");
+    this.cut.material.color = c("--accent");
     this.bedKey = "";
     this.buildBed(this.last.project.resolved.printer);
     this.draw();
@@ -166,7 +166,7 @@ export class Viewport {
     if (box.isEmpty()) box.copy(bed);
     const close = this.last.tab !== "prepare" || only != null;
     const c = (close ? box : bed).getCenter(new THREE.Vector3());
-    const r = close ? Math.max(8, box.getBoundingSphere(new THREE.Sphere()).radius) * 1.12 : Math.hypot(bed_x, bed_y) * 0.37;
+    const r = close ? Math.max(8, box.getBoundingSphere(new THREE.Sphere()).radius) * 1.12 : Math.hypot(bed_x, bed_y) * 0.47;
     const dir = { home: [0.42, -1, 0.72], top: [0, -0.001, 1], front: [0, -1, 0], right: [1, 0, 0] }[view];
     const fov = rad(this.camera.fov / 2);
     const dist = r / Math.sin(Math.min(fov, Math.atan(Math.tan(fov) * this.camera.aspect)));
@@ -240,7 +240,7 @@ export class Viewport {
     this.nozzle.visible = showBeads && partial && !!this.beads!.tip(this.nozzle.position);
     if (changed("project", "selected", "tab", "activeModifier")) this.buildMods(s);
     if (changed("summary", "tab")) this.buildMarks(s);
-    if (changed("report", "deform", "clip", "tab")) this.buildCloud(s);
+    if (changed("report", "deform", "clip", "tab", "lineZone", "optimized", "applied")) this.buildCloud(s);
     if (changed("loads", "fixtures", "tab", "activeLoad", "report")) this.buildArrows(s);
     if (changed("tab", "tool", "picking")) this.hover(null);
     if (changed("project", "selected", "tab", "tool", "cut", "mode", "busy")) this.placeCut(s);
@@ -295,7 +295,7 @@ export class Viewport {
     }
     this.bed.add(lines(edge, c("--volume")));
     for (const poly of polygons(String(p.bed_exclude_area))) {
-      const m = new THREE.Mesh(new THREE.ShapeGeometry(new THREE.Shape(poly)), new THREE.MeshBasicMaterial({ color: c("--heat"), transparent: true, opacity: 0.4, side: THREE.DoubleSide, depthWrite: false }));
+      const m = new THREE.Mesh(new THREE.ShapeGeometry(new THREE.Shape(poly)), new THREE.MeshBasicMaterial({ color: c("--heat"), transparent: true, opacity: 0.16, side: THREE.DoubleSide, depthWrite: false }));
       m.position.z = 0.05;
       this.bed.add(m);
     }
@@ -783,11 +783,20 @@ export class Viewport {
     for (let i = 1; i < pos.length; i += 3) [lo, hi] = [Math.min(lo, pos[i]), Math.max(hi, pos[i])];
     // The section plane moves through the part from the front, which is the side facing the camera at first.
     const cut = lo + (hi - lo) * (1 - s.clip) - 1e-3;
+    // A zone of the line plan is laid open by taking off what lies above it.
+    const zone = s.lineZone === null ? undefined : linePlan(s)?.lines[s.lineZone];
+    const roof = zone ? zone.z[1] - voxel * 0.25 : Infinity;
+    const top = new Map<string, number>();
     const color = new THREE.Color();
     const mat = new THREE.Matrix4();
     let n = 0;
     for (let i = 0; i < c.count; i++) {
-      if (pos[i * 3 + 1] < cut) continue;
+      if (pos[i * 3 + 1] < cut || pos[i * 3 + 2] > roof) continue;
+      if (zone && pos[i * 3 + 2] > zone.z[0]) {
+        const key = `${Math.round(pos[i * 3] / voxel)},${Math.round(pos[i * 3 + 1] / voxel)}`;
+        const was = top.get(key);
+        if (was === undefined || pos[was * 3 + 2] < pos[i * 3 + 2]) top.set(key, i);
+      }
       const u = util[i];
       const k = Math.min(255, Math.max(0, Math.round(u * 255))) * 3;
       const q = u >= 1 ? OVER : [RAMP[k], RAMP[k + 1], RAMP[k + 2]];
@@ -803,6 +812,50 @@ export class Viewport {
     m.frustumCulled = false;
     this.cloud = m;
     this.scene.add(m);
+    if (zone) m.add(this.strokes(zone, [...top.values()], pos, disp, voxel, s.deform));
+  }
+
+  /** Strokes along the solid lines of a zone: long for the main direction, short for lines that cross it. */
+  private strokes(zone: LineZone, cells: number[], pos: Float32Array, disp: Float32Array, voxel: number, deform: number): THREE.Object3D {
+    const at = (i: number) => new THREE.Vector3(...[0, 1, 2].map((k) => pos[i * 3 + k] + disp[i * 3 + k] * deform));
+    const inside = (i: number) => !zone.area || (pos[i * 3] > zone.area[0] && pos[i * 3] < zone.area[2] && pos[i * 3 + 1] > zone.area[1] && pos[i * 3 + 1] < zone.area[3]);
+    const list = cells.filter(inside);
+    const pitch = Math.max(3 * voxel, Math.sqrt((list.length * voxel * voxel) / 130));
+    const key = (x: number, y: number) => `${Math.round(x / voxel)},${Math.round(y / voxel)}`;
+    const solid = new Set(list.map((i) => key(pos[i * 3], pos[i * 3 + 1])));
+    const marks: { p: THREE.Vector3; a: number; long: number; wide: number }[] = [];
+    if (zone.outline) {
+      // Along the edge itself: strokes on every side of a cell that faces out.
+      for (const i of list)
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]])
+          if (!solid.has(key(pos[i * 3] + dx * voxel, pos[i * 3 + 1] + dy * voxel))) {
+            const p = at(i);
+            marks.push({ p: p.add(new THREE.Vector3(-dx, -dy, 0).multiplyScalar(voxel * 0.6)), a: dx ? Math.PI / 2 : 0, long: voxel * 1.05, wide: 0.16 });
+          }
+    } else {
+      const [main, ...rest] = zone.angles ?? [0];
+      const count = new Map<number, number>();
+      for (const a of [main, ...rest]) count.set(a, (count.get(a) ?? 0) + 1);
+      const most = Math.max(...count.values());
+      const grid = new Map<string, number>();
+      for (const i of list) {
+        const [gx, gy] = [Math.floor(pos[i * 3] / pitch), Math.floor(pos[i * 3 + 1] / pitch)];
+        const off = (i: number) => Math.hypot(pos[i * 3] - (gx + 0.5) * pitch, pos[i * 3 + 1] - (gy + 0.5) * pitch);
+        const k = `${gx},${gy}`;
+        const was = grid.get(k);
+        if (was === undefined || off(i) < off(was)) grid.set(k, i);
+      }
+      for (const i of grid.values()) for (const [a, n] of count) marks.push({ p: at(i), a: rad(a), long: pitch * (n === most ? 0.86 : 0.34), wide: 0.13 });
+    }
+    const m = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: 0x12202b }), marks.length);
+    const turn = new THREE.Quaternion();
+    marks.forEach(({ p, a, long, wide }, i) => {
+      p.z += voxel * 0.5 + 0.08;
+      const w = Math.min(0.55, wide * pitch);
+      m.setMatrixAt(i, new THREE.Matrix4().compose(p, turn.setFromAxisAngle(new THREE.Vector3(0, 0, 1), a), new THREE.Vector3(long, w, 0.12)));
+    });
+    m.frustumCulled = false;
+    return m;
   }
 
   private buildArrows(s: S) {
@@ -911,7 +964,7 @@ function label(text: string, color: THREE.Color, x: number, y: number, width: nu
   c.width = 1024;
   c.height = 96;
   const g = c.getContext("2d")!;
-  g.font = "600 60px 'Archivo Variable', sans-serif";
+  g.font = "600 60px 'Inter Variable', sans-serif";
   g.fillStyle = "#" + color.getHexString();
   g.textBaseline = "middle";
   g.textAlign = centered ? "center" : "left";

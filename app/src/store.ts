@@ -6,7 +6,7 @@ import { Euler, MathUtils, Matrix4, Quaternion, Vector3 } from "three";
 import { rotation } from "./three/rotation";
 import { bambuOpen, bambuTemp, openPacksDir, type Source } from "./api/files";
 import type {
-  CalibrationKind, Change, ImportReport, Defs, Face, LoadCase, Model, Optimized, PackRef, PresetRef, Preview, PrinterRef, Progress, Project, ProjectPatch,
+  CalibrationKind, Change, ImportReport, Defs, Face, LineZone, LoadCase, Model, Optimized, PackRef, PresetRef, Preview, PrinterRef, Progress, Project, ProjectPatch,
   RawPreview, Scope, StrengthReport, Summary, Sweep, Transform, Value, Values, Vec3, Level, Pick3, Modifier, PrinterHost, Purpose,
 } from "./api/types";
 
@@ -34,6 +34,8 @@ export interface Fixture {
 export interface Load extends Fixture {
   anchor: Vec3;
   force: Vec3;
+  /** Loads with the same number act together. Counted from 1. */
+  case: number;
 }
 /** The plane of the cut tool. */
 export interface Cut {
@@ -58,7 +60,7 @@ export interface Toast {
   kind: "error" | "info";
   text: string;
 }
-type ObjectPatch = Partial<Pick<Model, "settings" | "modifiers">>;
+type ObjectPatch = Partial<Pick<Model, "settings" | "modifiers" | "lines">>;
 export type PaintKind = "color" | "support" | "seam";
 /** What each kind of modifier does, and its color in the list and on the part. */
 export const PURPOSES: Record<Purpose, { name: string; color: string }> = {
@@ -139,6 +141,8 @@ interface State {
   applied: boolean;
   deform: number;
   clip: number;
+  /** Zone of the line plan that is drawn on the stress map. */
+  lineZone: number | null;
 }
 
 const empty: Project = {
@@ -198,6 +202,7 @@ export const useStore = create<State>(() => ({
   applied: false,
   deform: 0,
   clip: 1,
+  lineZone: null,
 }));
 const { getState: get, setState: set } = useStore;
 if (import.meta.env.DEV) (window as unknown as { store: unknown }).store = useStore;
@@ -311,7 +316,7 @@ function touch() {
   set((s) => ({ stale: !!s.summary }));
 }
 function forgetStrength() {
-  set({ report: null, sweep: null, optimized: null, applied: false });
+  set({ report: null, sweep: null, optimized: null, applied: false, lineZone: null });
 }
 
 // Edits are sent one at a time, so answers cannot arrive out of order.
@@ -730,13 +735,13 @@ export function loadCase(): LoadCase {
   const s = get();
   return {
     fixtures: s.fixtures.map((f) => f.pick),
-    loads: s.loads.map((l) => ({ pick: l.pick, force: l.force })),
+    loads: s.loads.map((l) => ({ pick: l.pick, force: l.force, case: l.case })),
     ...(s.voxel === null ? {} : { voxel: s.voxel }),
     ...(s.target === null ? {} : { object: s.target }),
   };
 }
 export const editLoads = (p: Partial<Pick<State, "fixtures" | "loads" | "activeLoad" | "picking" | "voxel" | "target">>) =>
-  set({ ...p, ...("fixtures" in p || "loads" in p || "voxel" in p ? { report: null, sweep: null, optimized: null, applied: false } : {}) });
+  set({ ...p, ...("fixtures" in p || "loads" in p || "voxel" in p ? { report: null, sweep: null, optimized: null, applied: false, lineZone: null } : {}) });
 export function addPick(id: ModelId, face: Omit<Fixture, "id">, anchor: Vec3) {
   const s = get();
   const other = s.target !== null && s.target !== id;
@@ -745,8 +750,31 @@ export function addPick(id: ModelId, face: Omit<Fixture, "id">, anchor: Vec3) {
   const fixtures = other ? [] : s.fixtures;
   const loads = other ? [] : s.loads;
   if (s.picking === "fixture") editLoads({ target: id, fixtures: [...fixtures, { id: n, ...face }], loads });
-  if (s.picking === "load") editLoads({ target: id, fixtures, loads: [...loads, { id: n, ...face, anchor, force: [0, 0, -100] }], activeLoad: n, picking: null });
+  if (s.picking === "load") editLoads({ target: id, fixtures, loads: [...loads, { id: n, ...face, anchor, force: [0, 0, -100], case: nextCase(loads) }], activeLoad: n, picking: null });
 }
+/** Once loads act one at a time, a new one gets its own turn too. */
+const nextCase = (l: Load[]) => (l.length > 1 && l.every((x, i) => l.findIndex((y) => y.case === x.case) === i) ? Math.max(...l.map((x) => x.case)) + 1 : (l[0]?.case ?? 1));
+/** The part whose strength is looked at, and the line plan to show on it, in plate coordinates. */
+export function linePlan(s: State): { id: ModelId; lines: LineZone[]; suggested: boolean } | null {
+  const o = s.project.objects.find((x) => x.id === s.target) ?? s.project.objects[0];
+  if (!o) return null;
+  if (s.optimized?.best.lines && !s.applied) return { id: o.id, lines: s.optimized.best.lines, suggested: true };
+  const [x, y] = o.transform.translate;
+  return { id: o.id, lines: o.lines.map((z) => ({ ...z, ...(z.area && { area: [z.area[0] + x, z.area[1] + y, z.area[2] + x, z.area[3] + y] as LineZone["area"] }) })), suggested: false };
+}
+/** Shows one zone of the line plan on the stress map, which it needs. */
+export async function showLines(i: number | null) {
+  if (i !== null && !get().report) {
+    const o = get().optimized;
+    await analyze();
+    set({ optimized: o });
+  }
+  set({ lineZone: i });
+}
+export const clearLines = (id: ModelId) => {
+  set({ lineZone: null, report: null });
+  return setObject(id, { lines: [] });
+};
 export const loadsKey = () => JSON.stringify(loadCase());
 /** Whether the engine still has the loads shown in the strength view. */
 export const useLoadsKnown = () => useStore((s) => s.solved !== null && s.fixtures.length > 0 && s.loads.length > 0 && s.solved === loadsKey());
@@ -767,6 +795,11 @@ export async function applyOptimized() {
   const o = get().optimized;
   if (!o) return;
   await setValues("process", 0, { ...fieldValues(o.best.field), ...o.best.settings });
+  const part = get().project.objects.find((x) => x.id === get().target) ?? get().project.objects[0];
+  if (o.best.lines && part) {
+    const [x, y] = part.transform.translate;
+    await setObject(part.id, { lines: o.best.lines.map((z) => ({ ...z, ...(z.area && { area: [z.area[0] - x, z.area[1] - y, z.area[2] - x, z.area[3] - y] as LineZone["area"] }) })) });
+  }
   set({ optimized: o, applied: true });
 }
 

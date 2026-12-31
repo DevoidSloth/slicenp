@@ -1,8 +1,8 @@
-// Viridis: perceptually even and readable with every common form of color blindness.
-const STOPS = [0x440154, 0x482878, 0x3e4a89, 0x31688e, 0x26838f, 0x1f9d8a, 0x35b779, 0x6cce59, 0xb4de2c, 0xfde725];
+// Calm blue to red through pale yellow. No green next to red, so it reads with the common forms of color blindness.
+const STOPS = [0x5b8fbe, 0x7fb3cf, 0xb5d3cf, 0xf0e3ae, 0xf6bd6b, 0xee8a45, 0xd9532f];
 export type RGB = [number, number, number];
 /** Marks material past its limit. Deliberately outside the ramp. */
-export const OVER: RGB = [255, 77, 94];
+export const OVER: RGB = [163, 18, 63];
 
 export const RAMP = new Uint8Array(256 * 3);
 for (let i = 0; i < 256; i++) {
@@ -21,20 +21,20 @@ export function hex(h: string): RGB {
 }
 
 const FEATURES: [RegExp, string][] = [
-  [/travel/, "#6f8fa3"],
-  [/overhang/, "#5a6fd8"],
-  [/outer.*wall|external.*perim/, "#f0a030"],
-  [/gap/, "#dfe3e6"],
-  [/wall|perim/, "#3f9b57"],
-  [/iron/, "#f2b8c6"],
-  [/top/, "#d6453d"],
-  [/bottom/, "#8c6bc9"],
-  [/bridge/, "#4aa3df"],
-  [/sparse|^infill|internal infill/, "#a8384f"],
-  [/interface/, "#2f8f83"],
-  [/support/, "#52c7b0"],
-  [/solid/, "#c06ab8"],
-  [/skirt|brim|raft/, "#9aa83a"],
-  [/tower|prime|wipe|purge/, "#b08d57"],
+  [/travel/, "#8b95a1"],
+  [/overhang/, "#d3557f"],
+  [/outer.*wall|external.*perim/, "#2f6fd6"],
+  [/gap/, "#dfe4ea"],
+  [/wall|perim/, "#7eabea"],
+  [/iron/, "#8ad3cb"],
+  [/top/, "#17a398"],
+  [/bottom/, "#5c7f95"],
+  [/bridge/, "#e2685f"],
+  [/sparse|^infill|internal infill/, "#f2a65a"],
+  [/interface/, "#4a9a72"],
+  [/support/, "#93cbaa"],
+  [/solid/, "#a994dd"],
+  [/skirt|brim|raft/, "#a9b2bc"],
+  [/tower|prime|wipe|purge/, "#c3ab8c"],
 ];
 export const featureColor = (role: string) => FEATURES.find(([r]) => r.test(role.toLowerCase().replaceAll("_", " ")))?.[1] ?? "#8a949b";

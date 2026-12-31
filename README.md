@@ -56,15 +56,22 @@ thickness, so the deposited volume matches the model.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/strength-dark.webp">
-  <img src="docs/media/strength-light.webp" alt="Strength view: the arm is held at one hole and loaded with 150 newtons at the other, with stress shown in color">
+  <img src="docs/media/strength-light.webp" alt="Strength view: the arm is held at one hole and loaded with 300 newtons at the other, with stress shown in color">
 </picture>
 
 - Click the faces that are held and loaded, set the force, and get a safety factor, the weakest spot and what to change
-- Finite element analysis with separate strength in and across layers, and infill data from our own
+- Finite element analysis with separate strength along lines, between lines and across layers, and infill data from our own
   [simulation study](docs/infill-study.md) of 22 patterns
 - Sweep of layer angles and directions for your loads
-- Optimizer for layer shape, walls and infill at a similar weight
+- Loads that act at once or one at a time: the part is judged by the worst case
+- Optimizer that turns the solid lines along your loads, and tunes layer shape, walls and infill at a similar weight.
+  See its line directions on the part before you slice
 - Results are predictions from typical material data, not measurements. Test anything that matters
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/lines-dark.webp">
+  <img src="docs/media/lines-light.webp" alt="Suggested line directions drawn as strokes on a part, with a list of angles for each height">
+</picture>
 
 ### Colors and materials
 
@@ -135,6 +142,7 @@ slicenp slice bracket.stl --printer "P1S 0.4" --process Strong -o bracket.gcode.
 slicenp slice sign.stl --printer Ender-3 --filament PLA --filament PLA --set color_change_mode=manual --change 2.4=2 -o sign.gcode
 slicenp sweep bracket.stl --fix -x --load +x:0,0,-80
 slicenp optimize bracket.stl --fix -x --load +x:0,0,-80 -o strong.gcode
+slicenp optimize bracket.stl --fix -x --load +x:0,0,-80@1 --load +x:0,50,0@2   # one load at a time
 slicenp help
 ```
 
