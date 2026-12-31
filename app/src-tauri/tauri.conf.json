@@ -27,6 +27,6 @@
       { "ext": ["3mf"], "name": "3MF model", "role": "Viewer", "mimeType": "model/3mf" },
       { "ext": ["slicenp"], "name": "SliceNP project", "role": "Editor" }
     ],
-    "macOS": { "minimumSystemVersion": "13.3" }
+    "macOS": { "minimumSystemVersion": "13.3", "signingIdentity": "-" }
   }
 }

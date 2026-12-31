@@ -63,7 +63,8 @@ npm ci
 npx tauri build
 ```
 
-macOS builds are unsigned: open the app once with right-click, Open.
+macOS builds run on Apple Silicon and Intel. They are not notarized by Apple, so macOS blocks the first
+launch: try to open the app once, then choose Open Anyway in System Settings, Privacy & Security.
 
 ## Command line
 

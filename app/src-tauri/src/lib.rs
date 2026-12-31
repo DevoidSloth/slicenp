@@ -90,6 +90,7 @@ fn open_files(app: &AppHandle, files: impl IntoIterator<Item = PathBuf>) {
 }
 
 pub fn run() {
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut builder = tauri::Builder::default();
     #[cfg(any(windows, target_os = "linux"))]
     {
