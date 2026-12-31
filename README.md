@@ -122,7 +122,10 @@ optimizer recommends flat layers unless a curve gains more than 3%.
 
 ## Install
 
-Installers will be attached to releases. To build from source you need [Rust](https://rustup.rs) and Node 20 or later:
+Download the installer for Windows or macOS from [Releases](https://github.com/DevoidSloth/slicenp/releases).
+Windows may warn about an unknown publisher: choose More info, then Run anyway.
+
+To build from source you need [Rust](https://rustup.rs) and Node 20 or later:
 
 ```sh
 cd app
